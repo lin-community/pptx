@@ -75,8 +75,12 @@ fun ParseParagraphs(doc: xml.XmlDoc, txBodyIdx: I32) -> List[SlideParagraph] {
 	for pi < pNodes.Len() {
 		let pIdx = pNodes[pi]
 		var align = "l"
+		var bullet = false
 		if let .Some(pPr) = doc.FindChild(pIdx, "a:pPr") {
 			align = doc.GetAttributeOr(pPr, "algn", "l")
+			if doc.FindChild(pPr, "a:buChar").IsSome() || doc.FindChild(pPr, "a:buAutoNum").IsSome() {
+				bullet = true
+			}
 		}
 		let rNodes = doc.FindChildren(pIdx, "a:r")
 		let runs: List[TextRun] = []
@@ -102,7 +106,7 @@ fun ParseParagraphs(doc: xml.XmlDoc, txBodyIdx: I32) -> List[SlideParagraph] {
 			}
 			ri += 1
 		}
-		out.Push(SlideParagraph{ runs: runs; align: align })
+		out.Push(SlideParagraph{ runs: runs; align: align; bullet: bullet })
 		pi += 1
 	}
 	out
@@ -237,7 +241,8 @@ fun FileNameOf(path: String) -> String {
 	}
 }
 
-/// Parses an OOXML `.pptx` byte buffer enforcing zip-slip, compression-ratio, and XML/XXE limits.
+/// Parses an OOXML `.pptx` byte buffer enforcing zip-slip, compression-ratio,
+/// cumulative byte budget, entry count, and XML/XXE limits.
 pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation ! PptxError {
 	let archive = match zip.Archive.OpenWithLimits(data, limits.ToZipLimits()) {
 		.Ok(a) => a
@@ -250,19 +255,29 @@ pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation 
 			return .Err(PptxError.New(kind, e.ToString()))
 		}
 	}
-	// Validate every entry name against path traversal before reading any part.
+	// Validate entry count and every entry name against path traversal before reading any part.
 	let names = archive.EntryNames()
+	if names.Len() > limits.maxEntries {
+		return .Err(PptxError.New(.LimitExceeded, "archive entry count exceeds maxEntries"))
+	}
 	var ni: I64 = 0
 	for ni < names.Len() {
 		_ = try ValidatePartPath(names[ni])
 		ni += 1
 	}
+	let totalRead = box 0
+	if let .Some(_) = archive.Find("[Content_Types].xml") {
+		_ = try SafeReadXmlBudgeted(archive, "[Content_Types].xml", limits, totalRead)
+	}
+	if let .Some(_) = archive.Find("_rels/.rels") {
+		_ = try SafeReadXmlBudgeted(archive, "_rels/.rels", limits, totalRead)
+	}
 	var pres = Presentation.New(.Ratio16x9)
 	if let .Some(_) = archive.Find("docProps/core.xml") {
-		let coreDoc = try SafeReadXml(archive, "docProps/core.xml", limits)
+		let coreDoc = try SafeReadXmlBudgeted(archive, "docProps/core.xml", limits, totalRead)
 		pres.metadata = ParseCoreProps(coreDoc)
 	}
-	let presDoc = try SafeReadXml(archive, "ppt/presentation.xml", limits)
+	let presDoc = try SafeReadXmlBudgeted(archive, "ppt/presentation.xml", limits, totalRead)
 	let pRoot = presDoc.RootIndex()
 	if let .Some(sz) = presDoc.FindChild(pRoot, "p:sldSz") {
 		let t = presDoc.GetAttributeOr(sz, "type", "screen16x9")
@@ -274,7 +289,7 @@ pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation 
 	}
 	var presRels: List[OpcRel] = []
 	if let .Some(_) = archive.Find("ppt/_rels/presentation.xml.rels") {
-		let rDoc = try SafeReadXml(archive, "ppt/_rels/presentation.xml.rels", limits)
+		let rDoc = try SafeReadXmlBudgeted(archive, "ppt/_rels/presentation.xml.rels", limits, totalRead)
 		presRels = ParseRelsDoc(rDoc)
 	}
 	let slidePaths: List[String] = []
@@ -297,7 +312,7 @@ pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation 
 		let relsPath = "${sDir}/_rels/${sFile}.rels"
 		var slideRels: List[OpcRel] = []
 		if let .Some(_) = archive.Find(relsPath) {
-			let srDoc = try SafeReadXml(archive, relsPath, limits)
+			let srDoc = try SafeReadXmlBudgeted(archive, relsPath, limits, totalRead)
 			slideRels = ParseRelsDoc(srDoc)
 		}
 		var slide = Slide.New()
@@ -307,13 +322,13 @@ pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation 
 			if slideRels[ri].relType.EndsWith("/notesSlide") {
 				let nPath = try ResolveRelTarget(sDir, slideRels[ri].target)
 				if let .Some(_) = archive.Find(nPath) {
-					let nDoc = try SafeReadXml(archive, nPath, limits)
+					let nDoc = try SafeReadXmlBudgeted(archive, nPath, limits, totalRead)
 					slide.notes = ParseNotesXml(nDoc)
 				}
 			}
 			ri += 1
 		}
-		let sDoc = try SafeReadXml(archive, sPath, limits)
+		let sDoc = try SafeReadXmlBudgeted(archive, sPath, limits, totalRead)
 		let sRoot = sDoc.RootIndex()
 		if let .Some(cSld) = sDoc.FindChild(sRoot, "p:cSld") {
 			if let .Some(bg) = sDoc.FindChild(cSld, "p:bg") {
@@ -417,7 +432,7 @@ pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation 
 						}
 						if let .Some(rel) = FindRel(slideRels, rid) {
 							let mPath = try ResolveRelTarget(sDir, rel.target)
-							let mBytes = try SafeReadBytes(archive, mPath, limits)
+							let mBytes = try SafeReadBytesBudgeted(archive, mPath, limits, totalRead)
 							let isSvg = mPath.EndsWith(".svg")
 							slide.elements.Push(.ImageEl(SlideImage{
 								relId: rid

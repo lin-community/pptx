@@ -55,12 +55,20 @@ pub struct OpcRel {
 	pub external: Bool = false
 }
 
-/// Rejects path traversal (`..`), absolute paths, backslashes, and invalid ZIP entry names.
+/// Rejects path traversal (`..`), absolute paths, backslashes, NUL bytes, and invalid ZIP entry names.
 pub fun ValidatePartPath(path: String) -> String ! PptxError {
 	if path.Len() == 0 {
 		return .Err(PptxError.New(.PathTraversal, "empty part path"))
 	}
-	if path.ByteAt(0) == b'/' || path.ByteAt(0) == b'\\' {
+	var i: I64 = 0
+	for i < path.Len() {
+		let b = path.ByteAt(i)
+		if b == 0u8 || b == b'\\' {
+			return .Err(PptxError.New(.PathTraversal, "illegal byte in part path: ${path}"))
+		}
+		i += 1
+	}
+	if path.ByteAt(0) == b'/' {
 		return .Err(PptxError.New(.PathTraversal, "absolute part path rejected: ${path}"))
 	}
 	match zip.ValidateEntryName(path) {
@@ -70,10 +78,18 @@ pub fun ValidatePartPath(path: String) -> String ! PptxError {
 }
 
 /// Resolves a relative OPC target inside `baseDir` (e.g. `"ppt/slides"` + `"../media/image1.png"` -> `"ppt/media/image1.png"`).
-/// Blocks any path escaping above the archive root.
+/// Blocks backslashes, NUL bytes, and any path escaping above the archive root.
 pub fun ResolveRelTarget(baseDir: String, target: String) -> String ! PptxError {
 	if target.Len() == 0 {
 		return .Err(PptxError.New(.PathTraversal, "empty relationship target"))
+	}
+	var chk: I64 = 0
+	for chk < target.Len() {
+		let b = target.ByteAt(chk)
+		if b == 0u8 || b == b'\\' {
+			return .Err(PptxError.New(.PathTraversal, "illegal byte in relationship target: ${target}"))
+		}
+		chk += 1
 	}
 	if target.ByteAt(0) == b'/' {
 		return ValidatePartPath(target.Slice(1, target.Len()))
@@ -144,6 +160,47 @@ pub fun SafeReadBytes(archive: zip.Archive, name: String, limits: PptxLimits) ->
 /// Reads and strictly parses an XML part using `xml.ParseWith` (DTD/ENTITY expansion disabled).
 pub fun SafeReadXml(archive: zip.Archive, name: String, limits: PptxLimits) -> xml.XmlDoc ! PptxError {
 	let raw = try SafeReadBytes(archive, name, limits)
+	let text = bytes.ToStringBytes(raw)
+	match xml.ParseWith(text, limits.ToXmlLimits()) {
+		.Ok(doc) => .Ok(doc)
+		.Err(e) => {
+			let kind: PptxErrorKind = match e.kind {
+				.LimitExceeded => .LimitExceeded
+				_ => .XmlError
+			}
+			.Err(PptxError.New(kind, "${name}: ${e.ToString()}"))
+		}
+	}
+}
+
+/// Reads raw bytes of an archive part enforcing path validation, `limits`, and a cumulative
+/// `totalRead` byte budget across the entire presentation package.
+pub fun SafeReadBytesBudgeted(
+	archive: zip.Archive,
+	name: String,
+	limits: PptxLimits,
+	totalRead: ^I64,
+) -> List[U8] ! PptxError {
+	let data = try SafeReadBytes(archive, name, limits)
+	let nextTotal = *totalRead + data.Len()
+	if nextTotal > limits.maxTotalBytes {
+		return .Err(PptxError.New(
+			.LimitExceeded,
+			"cumulative decompressed bytes (${nextTotal}) exceeds maxTotalBytes (${limits.maxTotalBytes})",
+		))
+	}
+	*totalRead = nextTotal
+	.Ok(data)
+}
+
+/// Reads and strictly parses an XML part using `xml.ParseWith` while charging `totalRead`.
+pub fun SafeReadXmlBudgeted(
+	archive: zip.Archive,
+	name: String,
+	limits: PptxLimits,
+	totalRead: ^I64,
+) -> xml.XmlDoc ! PptxError {
+	let raw = try SafeReadBytesBudgeted(archive, name, limits, totalRead)
 	let text = bytes.ToStringBytes(raw)
 	match xml.ParseWith(text, limits.ToXmlLimits()) {
 		.Ok(doc) => .Ok(doc)

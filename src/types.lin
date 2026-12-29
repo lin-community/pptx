@@ -67,11 +67,16 @@ def TextRun {
 pub struct SlideParagraph {
 	pub runs: List[TextRun] = []
 	pub align: String = "l"
+	pub bullet: Bool = false
 }
 
 def SlideParagraph {
 	pub fun Text(text: String) -> SlideParagraph {
 		SlideParagraph{ runs: [TextRun.Plain(text)] }
+	}
+
+	pub fun Bullet(text: String) -> SlideParagraph {
+		SlideParagraph{ runs: [TextRun.Plain(text)]; bullet: true }
 	}
 
 	pub fun PlainText(self) -> String {
@@ -207,6 +212,45 @@ def Slide {
 
 	pub fun AddTextBox(var self, tb: TextBox) {
 		self.elements.Push(.TextBoxEl(tb))
+	}
+
+	/// Convenience helper adding a styled top-of-slide title `TextBox`.
+	pub fun AddTitle(var self, title: String) {
+		self.elements.Push(.TextBoxEl(TextBox{
+			name: "Title"
+			rect: Rect{
+				x: 64
+				y: 40
+				w: 1152
+				h: 80
+			}
+			paragraphs: [
+				SlideParagraph{
+					align: "l"
+					runs: [TextRun.Styled(title, RunStyle{ bold: true; fontSizePt: 32 })]
+				},
+			]
+		}))
+	}
+
+	/// Convenience helper adding a bulleted list `TextBox` below the title region.
+	pub fun AddBullets(var self, items: List[String]) {
+		let paras: List[SlideParagraph] = []
+		var i: I64 = 0
+		for i < items.Len() {
+			paras.Push(SlideParagraph.Bullet(items[i]))
+			i += 1
+		}
+		self.elements.Push(.TextBoxEl(TextBox{
+			name: "Bullets"
+			rect: Rect{
+				x: 64
+				y: 140
+				w: 1152
+				h: 480
+			}
+			paragraphs: paras
+		}))
 	}
 
 	pub fun AddShape(var self, s: Shape) {

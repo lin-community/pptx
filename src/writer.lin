@@ -107,8 +107,19 @@ fun WriteTextBoxXml(var xw: xml.XmlWriter, id: I64, tb: TextBox) -> Unit ! PptxE
 		for pi < tb.paragraphs.Len() {
 			let p = tb.paragraphs[pi]
 			try XwOk(xw.StartElementNoAttrs("a:p"))
-			if p.align.Len() > 0 && p.align != "l" {
-				try XwOk(xw.EmptyElement("a:pPr", [xml.Attr("algn", p.align)]))
+			let hasAlign = p.align.Len() > 0 && p.align != "l"
+			if hasAlign || p.bullet {
+				let pPrAttrs: List[xml.XmlAttribute] = []
+				if hasAlign {
+					pPrAttrs.Push(xml.Attr("algn", p.align))
+				}
+				if p.bullet {
+					try XwOk(xw.StartElement("a:pPr", pPrAttrs))
+					try XwOk(xw.EmptyElement("a:buChar", [xml.Attr("char", "•")]))
+					try XwOk(xw.EndElementNamed("a:pPr"))
+				} else {
+					try XwOk(xw.EmptyElement("a:pPr", pPrAttrs))
+				}
 			}
 			var ri: I64 = 0
 			for ri < p.runs.Len() {
