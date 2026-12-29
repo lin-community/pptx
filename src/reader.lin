@@ -1,24 +1,27 @@
-//! Bounded OOXML PresentationML (`.pptx`) reader reusing `zip` and `xml.ParseWith`.
+//! Bounded OOXML PresentationML (`.pptx`) reader reusing `zip` and zero-alloc `xml.XmlDoc` arena traversal.
 
 import xml
 import zip
 
+@NoGC
 fun ParseIntOr(s: String, fallback: I64) -> I64 {
-	if s.Len() == 0 {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	if n == 0 {
 		return fallback
 	}
 	var neg = false
 	var i: I64 = 0
-	if s.ByteAt(0) == b'-' {
+	if bs[0] == b'-' {
 		neg = true
 		i = 1
 	}
-	if i >= s.Len() {
+	if i >= n {
 		return fallback
 	}
 	var val: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+	for i < n {
+		let b = bs[i]
 		if b < b'0' || b > b'9' {
 			return fallback
 		}
@@ -28,178 +31,397 @@ fun ParseIntOr(s: String, fallback: I64) -> I64 {
 	if neg { -val } else { val }
 }
 
-fun FindRel(rels: List[OpcRel], id: String) -> ?OpcRel {
+fun FindRel(relsSl: Slice[OpcRel], id: String) -> ?OpcRel {
 	var i: I64 = 0
-	for i < rels.Len() {
-		if rels[i].id == id {
-			return .Some(rels[i])
+	for i < relsSl.Len() {
+		if relsSl[i].id == id {
+			return .Some(relsSl[i])
 		}
 		i += 1
 	}
 	.None
 }
 
-fun ParseXfrmRect(doc: xml.XmlDoc, parentIdx: I32, xfrmTag: String) -> Rect {
+@NoGC
+fun GetAttrDirect(
+	nodesSl: Slice[xml.XmlNode],
+	attrsSl: Slice[xml.XmlAttrEntry],
+	nodeIdx: I32,
+	name: String,
+	fallback: String,
+) -> String {
+	let ni = nodeIdx as I64
+	if ni < 0 || ni >= nodesSl.Len() {
+		return fallback
+	}
+	var aIdx = nodesSl[ni].firstAttr
+	for aIdx != xml.NO_ATTR {
+		let a = attrsSl[aIdx as I64]
+		if a.name == name {
+			return a.value
+		}
+		aIdx = a.next
+	}
+	fallback
+}
+
+@NoGC
+fun FindChildDirect(nodesSl: Slice[xml.XmlNode], parentIdx: I32, name: String) -> I32 {
+	let pi = parentIdx as I64
+	if pi < 0 || pi >= nodesSl.Len() {
+		return xml.NO_NODE
+	}
+	var cur = nodesSl[pi].firstChild
+	for cur != xml.NO_NODE {
+		let n = nodesSl[cur as I64]
+		if n.kind == .Element && n.name == name {
+			return cur
+		}
+		cur = n.nextSibling
+	}
+	xml.NO_NODE
+}
+
+fun ParseXfrmFromNode(nodesSl: Slice[xml.XmlNode], attrsSl: Slice[xml.XmlAttrEntry], xfIdx: I32) -> Rect {
 	var rect = Rect{
 		x: 0
 		y: 0
 		w: 0
 		h: 0
 	}
-	if let .Some(xf) = doc.FindChild(parentIdx, xfrmTag) {
-		if let .Some(off) = doc.FindChild(xf, "a:off") {
-			rect.x = EmuToPx(ParseIntOr(doc.GetAttributeOr(off, "x", "0"), 0))
-			rect.y = EmuToPx(ParseIntOr(doc.GetAttributeOr(off, "y", "0"), 0))
+	var cur = nodesSl[xfIdx as I64].firstChild
+	for cur != xml.NO_NODE {
+		let n = nodesSl[cur as I64]
+		if n.kind == .Element {
+			if n.name == "a:off" {
+				var aIdx = n.firstAttr
+				for aIdx != xml.NO_ATTR {
+					let a = attrsSl[aIdx as I64]
+					if a.name == "x" {
+						rect.x = EmuToPx(ParseIntOr(a.value, 0))
+					} else if a.name == "y" {
+						rect.y = EmuToPx(ParseIntOr(a.value, 0))
+					}
+					aIdx = a.next
+				}
+			} else if n.name == "a:ext" {
+				var aIdx = n.firstAttr
+				for aIdx != xml.NO_ATTR {
+					let a = attrsSl[aIdx as I64]
+					if a.name == "cx" {
+						rect.w = EmuToPx(ParseIntOr(a.value, 0))
+					} else if a.name == "cy" {
+						rect.h = EmuToPx(ParseIntOr(a.value, 0))
+					}
+					aIdx = a.next
+				}
+			}
 		}
-		if let .Some(ext) = doc.FindChild(xf, "a:ext") {
-			rect.w = EmuToPx(ParseIntOr(doc.GetAttributeOr(ext, "cx", "0"), 0))
-			rect.h = EmuToPx(ParseIntOr(doc.GetAttributeOr(ext, "cy", "0"), 0))
-		}
+		cur = n.nextSibling
 	}
 	rect
 }
 
-fun ParseSolidFillHex(doc: xml.XmlDoc, parentIdx: I32) -> String {
-	if let .Some(sf) = doc.FindChild(parentIdx, "a:solidFill") {
-		if let .Some(clr) = doc.FindChild(sf, "a:srgbClr") {
-			return doc.GetAttributeOr(clr, "val", "")
+@NoGC
+fun ParseSolidFillHexDirect(nodesSl: Slice[xml.XmlNode], attrsSl: Slice[xml.XmlAttrEntry], parentIdx: I32) -> String {
+	let sf = FindChildDirect(nodesSl, parentIdx, "a:solidFill")
+	if sf != xml.NO_NODE {
+		let clr = FindChildDirect(nodesSl, sf, "a:srgbClr")
+		if clr != xml.NO_NODE {
+			return GetAttrDirect(nodesSl, attrsSl, clr, "val", "")
 		}
 	}
 	""
 }
 
-fun ParseParagraphs(doc: xml.XmlDoc, txBodyIdx: I32) -> List[SlideParagraph] {
-	let pNodes = doc.FindChildren(txBodyIdx, "a:p")
+fun ParseParagraphsDirect(
+	doc: xml.XmlDoc,
+	nodesSl: Slice[xml.XmlNode],
+	attrsSl: Slice[xml.XmlAttrEntry],
+	txBodyIdx: I32,
+) -> List[SlideParagraph] {
 	let out: List[SlideParagraph] = []
-	var pi: I64 = 0
-	for pi < pNodes.Len() {
-		let pIdx = pNodes[pi]
-		var align = "l"
-		var bullet = false
-		if let .Some(pPr) = doc.FindChild(pIdx, "a:pPr") {
-			align = doc.GetAttributeOr(pPr, "algn", "l")
-			if doc.FindChild(pPr, "a:buChar").IsSome() || doc.FindChild(pPr, "a:buAutoNum").IsSome() {
-				bullet = true
-			}
-		}
-		let rNodes = doc.FindChildren(pIdx, "a:r")
-		let runs: List[TextRun] = []
-		var ri: I64 = 0
-		for ri < rNodes.Len() {
-			let rIdx = rNodes[ri]
-			var style = RunStyle{}
-			if let .Some(rPr) = doc.FindChild(rIdx, "a:rPr") {
-				style.bold = doc.GetAttributeOr(rPr, "b", "0") == "1"
-				style.italic = doc.GetAttributeOr(rPr, "i", "0") == "1"
-				style.underline = doc.GetAttributeOr(rPr, "u", "") == "sng"
-				let szHundred = ParseIntOr(doc.GetAttributeOr(rPr, "sz", "0"), 0)
-				if szHundred > 0 {
-					style.fontSizePt = szHundred / 100
+	var pCur = nodesSl[txBodyIdx as I64].firstChild
+	for pCur != xml.NO_NODE {
+		let pNode = nodesSl[pCur as I64]
+		if pNode.kind == .Element && pNode.name == "a:p" {
+			var align = "l"
+			var bullet = false
+			let runs: List[TextRun] = []
+			var cCur = pNode.firstChild
+			for cCur != xml.NO_NODE {
+				let cNode = nodesSl[cCur as I64]
+				if cNode.kind == .Element {
+					if cNode.name == "a:r" {
+						var style = RunStyle{}
+						var tIdx: I32 = xml.NO_NODE
+						var rc = cNode.firstChild
+						for rc != xml.NO_NODE {
+							let rn = nodesSl[rc as I64]
+							if rn.kind == .Element {
+								if rn.name == "a:t" && tIdx == xml.NO_NODE {
+									tIdx = rc
+								} else if rn.name == "a:rPr" {
+									var aIdx = rn.firstAttr
+									for aIdx != xml.NO_ATTR {
+										let a = attrsSl[aIdx as I64]
+										if a.name == "b" {
+											style.bold = a.value == "1"
+										} else if a.name == "i" {
+											style.italic = a.value == "1"
+										} else if a.name == "u" {
+											style.underline = a.value == "sng"
+										} else if a.name == "sz" {
+											let szHundred = ParseIntOr(a.value, 0)
+											if szHundred > 0 {
+												style.fontSizePt = szHundred / 100
+											}
+										}
+										aIdx = a.next
+									}
+									var pc = rn.firstChild
+									for pc != xml.NO_NODE {
+										let pn = nodesSl[pc as I64]
+										if pn.kind == .Element {
+											if pn.name == "a:solidFill" {
+												let clr = FindChildDirect(nodesSl, pc, "a:srgbClr")
+												if clr != xml.NO_NODE {
+													style.colorHex = GetAttrDirect(nodesSl, attrsSl, clr, "val", "")
+												}
+											} else if pn.name == "a:latin" {
+												style.fontFamily = GetAttrDirect(nodesSl, attrsSl, pc, "typeface", "")
+											}
+										}
+										pc = pn.nextSibling
+									}
+								}
+							}
+							rc = rn.nextSibling
+						}
+						if tIdx != xml.NO_NODE {
+							runs.Push(TextRun{ text: DirectNodeText(doc, nodesSl, tIdx); style: style })
+						}
+					} else if cNode.name == "a:pPr" {
+						align = GetAttrDirect(nodesSl, attrsSl, cCur, "algn", "l")
+						var pc = cNode.firstChild
+						for pc != xml.NO_NODE {
+							let pn = nodesSl[pc as I64]
+							if pn.kind == .Element && (pn.name == "a:buChar" || pn.name == "a:buAutoNum") {
+								bullet = true
+								break
+							}
+							pc = pn.nextSibling
+						}
+					}
 				}
-				style.colorHex = ParseSolidFillHex(doc, rPr)
-				if let .Some(lat) = doc.FindChild(rPr, "a:latin") {
-					style.fontFamily = doc.GetAttributeOr(lat, "typeface", "")
-				}
+				cCur = cNode.nextSibling
 			}
-			if let .Some(t) = doc.FindChild(rIdx, "a:t") {
-				runs.Push(TextRun{ text: doc.TextContent(t); style: style })
-			}
-			ri += 1
+			out.Push(SlideParagraph{ runs: runs; align: align; bullet: bullet })
 		}
-		out.Push(SlideParagraph{ runs: runs; align: align; bullet: bullet })
-		pi += 1
+		pCur = pNode.nextSibling
 	}
 	out
 }
 
-fun ParseNotesXml(doc: xml.XmlDoc) -> String {
-	let root = doc.RootIndex()
-	if let .Some(cSld) = doc.FindChild(root, "p:cSld") {
-		if let .Some(spTree) = doc.FindChild(cSld, "p:spTree") {
-			let sps = doc.FindChildren(spTree, "p:sp")
-			var i: I64 = 0
-			for i < sps.Len() {
-				if let .Some(tx) = doc.FindChild(sps[i], "p:txBody") {
-					let paras = ParseParagraphs(doc, tx)
+/// Extracts plain text directly from the first non-empty `p:txBody` in a notes slide without
+/// allocating intermediate `SlideParagraph` / `TextRun` lists.
+fun ExtractTxBodyPlainDirect(
+	doc: xml.XmlDoc,
+	nodesSl: Slice[xml.XmlNode],
+	txBodyIdx: I32,
+	firstParaOnly: Bool,
+) -> String {
+	var singleStr = ""
+	var pieces: I64 = 0
+	var multiSb: ?StringBuilder = .None
+	var pCount: I64 = 0
+	var pCur = nodesSl[txBodyIdx as I64].firstChild
+	for pCur != xml.NO_NODE {
+		let pNode = nodesSl[pCur as I64]
+		if pNode.kind == .Element && pNode.name == "a:p" {
+			if pCount > 0 {
+				if firstParaOnly {
+					break
+				}
+				if pieces == 1 {
 					let sb = StringBuilder.New()
-					var pi: I64 = 0
-					for pi < paras.Len() {
-						if pi > 0 {
-							sb.Append("\n")
-						}
-						sb.Append(paras[pi].PlainText())
-						pi += 1
+					sb.Append(singleStr)
+					sb.AppendByte(b'\n')
+					multiSb = .Some(sb)
+					pieces = 2
+				} else if pieces > 1 {
+					if let .Some(sb) = multiSb {
+						sb.AppendByte(b'\n')
 					}
-					let txt = sb.Build()
-					if txt.Len() > 0 {
-						return txt
+				} else {
+					let sb = StringBuilder.New()
+					sb.AppendByte(b'\n')
+					multiSb = .Some(sb)
+					pieces = 2
+				}
+			}
+			pCount += 1
+			var rCur = pNode.firstChild
+			for rCur != xml.NO_NODE {
+				let rNode = nodesSl[rCur as I64]
+				if rNode.kind == .Element && rNode.name == "a:r" {
+					let tIdx = FindChildDirect(nodesSl, rCur, "a:t")
+					if tIdx != xml.NO_NODE {
+						let txt = DirectNodeText(doc, nodesSl, tIdx)
+						if txt.Len() > 0 {
+							if pieces == 0 {
+								singleStr = txt
+								pieces = 1
+							} else if pieces == 1 {
+								let sb = StringBuilder.New()
+								sb.Append(singleStr)
+								sb.Append(txt)
+								multiSb = .Some(sb)
+								pieces = 2
+							} else {
+								if let .Some(sb) = multiSb {
+									sb.Append(txt)
+								}
+							}
+						}
 					}
 				}
-				i += 1
+				rCur = rNode.nextSibling
 			}
 		}
+		pCur = pNode.nextSibling
+	}
+	if pieces == 0 {
+		""
+	} else if pieces == 1 {
+		singleStr
+	} else {
+		match multiSb {
+			.Some(sb) => sb.Build()
+			.None => ""
+		}
+	}
+}
+
+fun ParseNotesXmlDirect(doc: xml.XmlDoc) -> String {
+	let nodesSl = doc.nodes.AsSlice()
+	let cSld = FindChildDirect(nodesSl, doc.RootIndex(), "p:cSld")
+	if cSld == xml.NO_NODE {
+		return ""
+	}
+	let spTree = FindChildDirect(nodesSl, cSld, "p:spTree")
+	if spTree == xml.NO_NODE {
+		return ""
+	}
+	var spCur = nodesSl[spTree as I64].firstChild
+	for spCur != xml.NO_NODE {
+		let spNode = nodesSl[spCur as I64]
+		if spNode.kind == .Element && spNode.name == "p:sp" {
+			let tx = FindChildDirect(nodesSl, spCur, "p:txBody")
+			if tx != xml.NO_NODE {
+				let txt = ExtractTxBodyPlainDirect(doc, nodesSl, tx, false)
+				if txt.Len() > 0 {
+					return txt
+				}
+			}
+		}
+		spCur = spNode.nextSibling
 	}
 	""
 }
 
-fun ParseSlideTable(doc: xml.XmlDoc, gfIdx: I32) -> ?SlideTable {
+fun ParseSlideTableDirect(
+	doc: xml.XmlDoc,
+	nodesSl: Slice[xml.XmlNode],
+	attrsSl: Slice[xml.XmlAttrEntry],
+	gfIdx: I32,
+) -> ?SlideTable {
 	var name = "Table"
-	if let .Some(nv) = doc.FindChild(gfIdx, "p:nvGraphicFramePr") {
-		if let .Some(cNv) = doc.FindChild(nv, "p:cNvPr") {
-			name = doc.GetAttributeOr(cNv, "name", "Table")
+	var rect = Rect{
+		x: 0
+		y: 0
+		w: 0
+		h: 0
+	}
+	var gIdx: I32 = xml.NO_NODE
+	var cur = nodesSl[gfIdx as I64].firstChild
+	for cur != xml.NO_NODE {
+		let n = nodesSl[cur as I64]
+		if n.kind == .Element {
+			if n.name == "p:nvGraphicFramePr" {
+				let cNv = FindChildDirect(nodesSl, cur, "p:cNvPr")
+				if cNv != xml.NO_NODE {
+					name = GetAttrDirect(nodesSl, attrsSl, cNv, "name", "Table")
+				}
+			} else if n.name == "p:xfrm" {
+				rect = ParseXfrmFromNode(nodesSl, attrsSl, cur)
+			} else if n.name == "a:graphic" {
+				gIdx = cur
+			}
 		}
+		cur = n.nextSibling
 	}
-	let rect = ParseXfrmRect(doc, gfIdx, "p:xfrm")
-	let g = match doc.FindChild(gfIdx, "a:graphic") {
-		.Some(v) => v
-		.None => return .None
+	if gIdx == xml.NO_NODE {
+		return .None
 	}
-	let gd = match doc.FindChild(g, "a:graphicData") {
-		.Some(v) => v
-		.None => return .None
+	let gd = FindChildDirect(nodesSl, gIdx, "a:graphicData")
+	if gd == xml.NO_NODE {
+		return .None
 	}
-	let tblNode = match doc.FindChild(gd, "a:tbl") {
-		.Some(v) => v
-		.None => return .None
+	let tblNode = FindChildDirect(nodesSl, gd, "a:tbl")
+	if tblNode == xml.NO_NODE {
+		return .None
 	}
 	let colWidths: List[I64] = []
-	if let .Some(grid) = doc.FindChild(tblNode, "a:tblGrid") {
-		let cols = doc.FindChildren(grid, "a:gridCol")
-		var ci: I64 = 0
-		for ci < cols.Len() {
-			colWidths.Push(EmuToPx(ParseIntOr(doc.GetAttributeOr(cols[ci], "w", "0"), 0)))
-			ci += 1
-		}
-	}
-	let trNodes = doc.FindChildren(tblNode, "a:tr")
 	let rows: List[SlideTableRow] = []
-	var ri: I64 = 0
-	for ri < trNodes.Len() {
-		let tcNodes = doc.FindChildren(trNodes[ri], "a:tc")
-		let cells: List[SlideTableCell] = []
-		var j: I64 = 0
-		for j < tcNodes.Len() {
-			let tcIdx = tcNodes[j]
-			var text = ""
-			var bold = false
-			if let .Some(tx) = doc.FindChild(tcIdx, "a:txBody") {
-				let paras = ParseParagraphs(doc, tx)
-				if paras.Len() > 0 {
-					text = paras[0].PlainText()
-					if paras[0].runs.Len() > 0 {
-						bold = paras[0].runs[0].style.bold
+	var tCur = nodesSl[tblNode as I64].firstChild
+	for tCur != xml.NO_NODE {
+		let tn = nodesSl[tCur as I64]
+		if tn.kind == .Element {
+			if tn.name == "a:tblGrid" {
+				var gc = tn.firstChild
+				for gc != xml.NO_NODE {
+					let gn = nodesSl[gc as I64]
+					if gn.kind == .Element && gn.name == "a:gridCol" {
+						colWidths.Push(EmuToPx(ParseIntOr(GetAttrDirect(nodesSl, attrsSl, gc, "w", "0"), 0)))
 					}
+					gc = gn.nextSibling
 				}
+			} else if tn.name == "a:tr" {
+				let cells: List[SlideTableCell] = []
+				var tcCur = tn.firstChild
+				for tcCur != xml.NO_NODE {
+					let tcNode = nodesSl[tcCur as I64]
+					if tcNode.kind == .Element && tcNode.name == "a:tc" {
+						var text = ""
+						var bold = false
+						var bgHex = ""
+						var kc = tcNode.firstChild
+						for kc != xml.NO_NODE {
+							let kn = nodesSl[kc as I64]
+							if kn.kind == .Element {
+								if kn.name == "a:txBody" {
+									let paras = ParseParagraphsDirect(doc, nodesSl, attrsSl, kc)
+									if paras.Len() > 0 {
+										text = paras[0].PlainText()
+										if paras[0].runs.Len() > 0 {
+											bold = paras[0].runs[0].style.bold
+										}
+									}
+								} else if kn.name == "a:tcPr" {
+									bgHex = ParseSolidFillHexDirect(nodesSl, attrsSl, kc)
+								}
+							}
+							kc = kn.nextSibling
+						}
+						cells.Push(SlideTableCell{ text: text; bgHex: bgHex; bold: bold })
+					}
+					tcCur = tcNode.nextSibling
+				}
+				rows.Push(SlideTableRow{ cells: cells })
 			}
-			var bgHex = ""
-			if let .Some(tcPr) = doc.FindChild(tcIdx, "a:tcPr") {
-				bgHex = ParseSolidFillHex(doc, tcPr)
-			}
-			cells.Push(SlideTableCell{ text: text; bgHex: bgHex; bold: bold })
-			j += 1
 		}
-		rows.Push(SlideTableRow{ cells: cells })
-		ri += 1
+		tCur = tn.nextSibling
 	}
 	.Some(SlideTable{
 		name: name
@@ -209,42 +431,90 @@ fun ParseSlideTable(doc: xml.XmlDoc, gfIdx: I32) -> ?SlideTable {
 	})
 }
 
+@NoGC
 fun DirOf(path: String) -> String {
-	var lastSlash: I64 = -1
-	var i: I64 = 0
-	for i < path.Len() {
-		if path.ByteAt(i) == b'/' {
-			lastSlash = i
+	let bs = path.Bytes()
+	var i = bs.Len() - 1
+	for i >= 0 {
+		if bs[i] == b'/' {
+			return path.Slice(0, i)
 		}
-		i += 1
+		i -= 1
 	}
-	if lastSlash < 0 {
-		""
-	} else {
-		path.Slice(0, lastSlash)
-	}
+	""
 }
 
+@NoGC
 fun FileNameOf(path: String) -> String {
-	var lastSlash: I64 = -1
-	var i: I64 = 0
-	for i < path.Len() {
-		if path.ByteAt(i) == b'/' {
-			lastSlash = i
+	let bs = path.Bytes()
+	let n = bs.Len()
+	var i = n - 1
+	for i >= 0 {
+		if bs[i] == b'/' {
+			return path.Slice(i + 1, n)
 		}
-		i += 1
+		i -= 1
 	}
-	if lastSlash < 0 {
-		path
-	} else {
-		path.Slice(lastSlash + 1, path.Len())
+	path
+}
+
+fun ReadValidatedEntryBudgeted(
+	archive: zip.Archive,
+	entry: zip.Entry,
+	zipLimits: zip.SecurityLimits,
+	maxTotalBytes: I64,
+	totalRead: ^I64,
+) -> List[U8] ! PptxError {
+	let data = match archive.ReadEntrySecure(entry, zipLimits) {
+		.Ok(d) => d
+		.Err(e) => {
+			let kind: PptxErrorKind = match e.kind {
+				.UnsafePath => .PathTraversal
+				.ZipBomb => .LimitExceeded
+				_ => .ZipError
+			}
+			return .Err(PptxError.New(kind, e.ToString()))
+		}
+	}
+	let nextTotal = *totalRead + data.Len()
+	if nextTotal > maxTotalBytes {
+		return .Err(PptxError.New(
+			.LimitExceeded,
+			"cumulative decompressed bytes (${nextTotal}) exceeds maxTotalBytes (${maxTotalBytes})",
+		))
+	}
+	*totalRead = nextTotal
+	.Ok(data)
+}
+
+fun ReadValidatedXmlBudgeted(
+	archive: zip.Archive,
+	entry: zip.Entry,
+	name: String,
+	zipLimits: zip.SecurityLimits,
+	xmlLimits: xml.XmlLimits,
+	maxTotalBytes: I64,
+	totalRead: ^I64,
+) -> xml.XmlDoc ! PptxError {
+	let raw = try ReadValidatedEntryBudgeted(archive, entry, zipLimits, maxTotalBytes, totalRead)
+	match xml.ParseSliceWith(raw.AsSlice(), xmlLimits) {
+		.Ok(doc) => .Ok(doc)
+		.Err(e) => {
+			let kind: PptxErrorKind = match e.kind {
+				.LimitExceeded => .LimitExceeded
+				_ => .XmlError
+			}
+			.Err(PptxError.New(kind, "${name}: ${e.ToString()}"))
+		}
 	}
 }
 
 /// Parses an OOXML `.pptx` byte buffer enforcing zip-slip, compression-ratio,
 /// cumulative byte budget, entry count, and XML/XXE limits.
 pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation ! PptxError {
-	let archive = match zip.Archive.OpenWithLimits(data, limits.ToZipLimits()) {
+	let zipLimits = limits.ToZipLimits()
+	let xmlLimits = limits.ToXmlLimits()
+	let archive = match zip.Archive.OpenWithLimits(data, zipLimits) {
 		.Ok(a) => a
 		.Err(e) => {
 			let kind: PptxErrorKind = match e.kind {
@@ -266,42 +536,85 @@ pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation 
 		ni += 1
 	}
 	let totalRead = box 0
-	if let .Some(_) = archive.Find("[Content_Types].xml") {
-		_ = try SafeReadXmlBudgeted(archive, "[Content_Types].xml", limits, totalRead)
+	if let .Some(e) = archive.Find("[Content_Types].xml") {
+		_ = try ReadValidatedXmlBudgeted(
+			archive,
+			e,
+			"[Content_Types].xml",
+			zipLimits,
+			xmlLimits,
+			limits.maxTotalBytes,
+			totalRead,
+		)
 	}
-	if let .Some(_) = archive.Find("_rels/.rels") {
-		_ = try SafeReadXmlBudgeted(archive, "_rels/.rels", limits, totalRead)
+	if let .Some(e) = archive.Find("_rels/.rels") {
+		_ = try ReadValidatedXmlBudgeted(archive, e, "_rels/.rels", zipLimits, xmlLimits, limits.maxTotalBytes, totalRead)
 	}
 	var pres = Presentation.New(.Ratio16x9)
-	if let .Some(_) = archive.Find("docProps/core.xml") {
-		let coreDoc = try SafeReadXmlBudgeted(archive, "docProps/core.xml", limits, totalRead)
+	if let .Some(e) = archive.Find("docProps/core.xml") {
+		let coreDoc = try ReadValidatedXmlBudgeted(
+			archive,
+			e,
+			"docProps/core.xml",
+			zipLimits,
+			xmlLimits,
+			limits.maxTotalBytes,
+			totalRead,
+		)
 		pres.metadata = ParseCoreProps(coreDoc)
 	}
-	let presDoc = try SafeReadXmlBudgeted(archive, "ppt/presentation.xml", limits, totalRead)
+	let presEntry = match archive.Find("ppt/presentation.xml") {
+		.Some(e) => e
+		.None => return .Err(PptxError.New(.MissingPart, "missing part: ppt/presentation.xml"))
+	}
+	let presDoc = try ReadValidatedXmlBudgeted(
+		archive,
+		presEntry,
+		"ppt/presentation.xml",
+		zipLimits,
+		xmlLimits,
+		limits.maxTotalBytes,
+		totalRead,
+	)
+	let pNodesSl = presDoc.nodes.AsSlice()
+	let pAttrsSl = presDoc.attributes.AsSlice()
 	let pRoot = presDoc.RootIndex()
-	if let .Some(sz) = presDoc.FindChild(pRoot, "p:sldSz") {
-		let t = presDoc.GetAttributeOr(sz, "type", "screen16x9")
-		let cx = ParseIntOr(presDoc.GetAttributeOr(sz, "cx", "12192000"), 12192000)
-		let cy = ParseIntOr(presDoc.GetAttributeOr(sz, "cy", "6858000"), 6858000)
+	let szIdx = FindChildDirect(pNodesSl, pRoot, "p:sldSz")
+	if szIdx != xml.NO_NODE {
+		let t = GetAttrDirect(pNodesSl, pAttrsSl, szIdx, "type", "screen16x9")
+		let cx = ParseIntOr(GetAttrDirect(pNodesSl, pAttrsSl, szIdx, "cx", "12192000"), 12192000)
+		let cy = ParseIntOr(GetAttrDirect(pNodesSl, pAttrsSl, szIdx, "cy", "6858000"), 6858000)
 		if t == "screen4x3" || (cy > 0 && cx * 3 == cy * 4) {
 			pres.aspect = .Ratio4x3
 		}
 	}
 	var presRels: List[OpcRel] = []
-	if let .Some(_) = archive.Find("ppt/_rels/presentation.xml.rels") {
-		let rDoc = try SafeReadXmlBudgeted(archive, "ppt/_rels/presentation.xml.rels", limits, totalRead)
+	if let .Some(e) = archive.Find("ppt/_rels/presentation.xml.rels") {
+		let rDoc = try ReadValidatedXmlBudgeted(
+			archive,
+			e,
+			"ppt/_rels/presentation.xml.rels",
+			zipLimits,
+			xmlLimits,
+			limits.maxTotalBytes,
+			totalRead,
+		)
 		presRels = ParseRelsDoc(rDoc)
 	}
+	let presRelsSl = presRels.AsSlice()
 	let slidePaths: List[String] = []
-	if let .Some(lst) = presDoc.FindChild(pRoot, "p:sldIdLst") {
-		let ids = presDoc.FindChildren(lst, "p:sldId")
-		var i: I64 = 0
-		for i < ids.Len() {
-			let rid = presDoc.GetAttributeOr(ids[i], "r:id", "")
-			if let .Some(rel) = FindRel(presRels, rid) {
-				slidePaths.Push(try ResolveRelTarget("ppt", rel.target))
+	let lstIdx = FindChildDirect(pNodesSl, pRoot, "p:sldIdLst")
+	if lstIdx != xml.NO_NODE {
+		var idCur = pNodesSl[lstIdx as I64].firstChild
+		for idCur != xml.NO_NODE {
+			let idNode = pNodesSl[idCur as I64]
+			if idNode.kind == .Element && idNode.name == "p:sldId" {
+				let rid = GetAttrDirect(pNodesSl, pAttrsSl, idCur, "r:id", "")
+				if let .Some(rel) = FindRel(presRelsSl, rid) {
+					slidePaths.Push(try ResolveRelTarget("ppt", rel.target))
+				}
 			}
-			i += 1
+			idCur = idNode.nextSibling
 		}
 	}
 	var si: I64 = 0
@@ -311,142 +624,212 @@ pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Presentation 
 		let sFile = FileNameOf(sPath)
 		let relsPath = "${sDir}/_rels/${sFile}.rels"
 		var slideRels: List[OpcRel] = []
-		if let .Some(_) = archive.Find(relsPath) {
-			let srDoc = try SafeReadXmlBudgeted(archive, relsPath, limits, totalRead)
+		if let .Some(e) = archive.Find(relsPath) {
+			let srDoc = try ReadValidatedXmlBudgeted(
+				archive,
+				e,
+				relsPath,
+				zipLimits,
+				xmlLimits,
+				limits.maxTotalBytes,
+				totalRead,
+			)
 			slideRels = ParseRelsDoc(srDoc)
 		}
+		let slideRelsSl = slideRels.AsSlice()
 		var slide = Slide.New()
 		// Parse linked speaker notes slide if present.
 		var ri: I64 = 0
-		for ri < slideRels.Len() {
-			if slideRels[ri].relType.EndsWith("/notesSlide") {
-				let nPath = try ResolveRelTarget(sDir, slideRels[ri].target)
-				if let .Some(_) = archive.Find(nPath) {
-					let nDoc = try SafeReadXmlBudgeted(archive, nPath, limits, totalRead)
-					slide.notes = ParseNotesXml(nDoc)
+		for ri < slideRelsSl.Len() {
+			if slideRelsSl[ri].relType.EndsWith("/notesSlide") {
+				let nPath = try ResolveRelTarget(sDir, slideRelsSl[ri].target)
+				if let .Some(e) = archive.Find(nPath) {
+					let nDoc = try ReadValidatedXmlBudgeted(
+						archive,
+						e,
+						nPath,
+						zipLimits,
+						xmlLimits,
+						limits.maxTotalBytes,
+						totalRead,
+					)
+					slide.notes = ParseNotesXmlDirect(nDoc)
 				}
 			}
 			ri += 1
 		}
-		let sDoc = try SafeReadXmlBudgeted(archive, sPath, limits, totalRead)
-		let sRoot = sDoc.RootIndex()
-		if let .Some(cSld) = sDoc.FindChild(sRoot, "p:cSld") {
-			if let .Some(bg) = sDoc.FindChild(cSld, "p:bg") {
-				if let .Some(bgPr) = sDoc.FindChild(bg, "p:bgPr") {
-					slide.backgroundHex = ParseSolidFillHex(sDoc, bgPr)
-				}
-			}
-			if let .Some(spTree) = sDoc.FindChild(cSld, "p:spTree") {
-				let kids = sDoc.ChildElements(spTree)
-				var ki: I64 = 0
-				for ki < kids.Len() {
-					let kIdx = kids[ki]
-					let tag = match sDoc.NodeAt(kIdx) {
-						.Some(n) => n.name
-						.None => ""
-					}
-					if tag == "p:sp" {
-						var name = "Shape"
-						var isTxBox = false
-						if let .Some(nv) = sDoc.FindChild(kIdx, "p:nvSpPr") {
-							if let .Some(cNv) = sDoc.FindChild(nv, "p:cNvPr") {
-								name = sDoc.GetAttributeOr(cNv, "name", "Shape")
-							}
-							if let .Some(cNvSp) = sDoc.FindChild(nv, "p:cNvSpPr") {
-								isTxBox = sDoc.GetAttributeOr(cNvSp, "txBox", "0") == "1"
-							}
+		let sEntry = match archive.Find(sPath) {
+			.Some(e) => e
+			.None => return .Err(PptxError.New(.MissingPart, "missing part: ${sPath}"))
+		}
+		let sDoc = try ReadValidatedXmlBudgeted(
+			archive,
+			sEntry,
+			sPath,
+			zipLimits,
+			xmlLimits,
+			limits.maxTotalBytes,
+			totalRead,
+		)
+		let sNodesSl = sDoc.nodes.AsSlice()
+		let sAttrsSl = sDoc.attributes.AsSlice()
+		let cSld = FindChildDirect(sNodesSl, sDoc.RootIndex(), "p:cSld")
+		if cSld != xml.NO_NODE {
+			var csCur = sNodesSl[cSld as I64].firstChild
+			for csCur != xml.NO_NODE {
+				let csNode = sNodesSl[csCur as I64]
+				if csNode.kind == .Element {
+					if csNode.name == "p:bg" {
+						let bgPr = FindChildDirect(sNodesSl, csCur, "p:bgPr")
+						if bgPr != xml.NO_NODE {
+							slide.backgroundHex = ParseSolidFillHexDirect(sNodesSl, sAttrsSl, bgPr)
 						}
-						var rect = Rect{
-							x: 0
-							y: 0
-							w: 0
-							h: 0
-						}
-						var prst = "rect"
-						var fillHex = ""
-						var borderHex = ""
-						if let .Some(spPr) = sDoc.FindChild(kIdx, "p:spPr") {
-							rect = ParseXfrmRect(sDoc, spPr, "a:xfrm")
-							if let .Some(pg) = sDoc.FindChild(spPr, "a:prstGeom") {
-								prst = sDoc.GetAttributeOr(pg, "prst", "rect")
-							}
-							fillHex = ParseSolidFillHex(sDoc, spPr)
-							if let .Some(ln) = sDoc.FindChild(spPr, "a:ln") {
-								borderHex = ParseSolidFillHex(sDoc, ln)
-							}
-						}
-						if isTxBox {
-							let paras: List[SlideParagraph] = match sDoc.FindChild(kIdx, "p:txBody") {
-								.Some(tx) => ParseParagraphs(sDoc, tx)
-								.None => []
-							}
-							slide.elements.Push(.TextBoxEl(TextBox{
-								name: name
-								rect: rect
-								paragraphs: paras
-								fillHex: fillHex
-								borderHex: borderHex
-							}))
-						} else {
-							var text = ""
-							if let .Some(tx) = sDoc.FindChild(kIdx, "p:txBody") {
-								let paras = ParseParagraphs(sDoc, tx)
-								if paras.Len() > 0 {
-									text = paras[0].PlainText()
+					} else if csNode.name == "p:spTree" {
+						var kCur = csNode.firstChild
+						for kCur != xml.NO_NODE {
+							let kNode = sNodesSl[kCur as I64]
+							if kNode.kind == .Element {
+								if kNode.name == "p:sp" {
+									var name = "Shape"
+									var isTxBox = false
+									var rect = Rect{
+										x: 0
+										y: 0
+										w: 0
+										h: 0
+									}
+									var prst = "rect"
+									var fillHex = ""
+									var borderHex = ""
+									var txBodyIdx: I32 = xml.NO_NODE
+									var spChild = kNode.firstChild
+									for spChild != xml.NO_NODE {
+										let scn = sNodesSl[spChild as I64]
+										if scn.kind == .Element {
+											if scn.name == "p:nvSpPr" {
+												var nc = scn.firstChild
+												for nc != xml.NO_NODE {
+													let nn = sNodesSl[nc as I64]
+													if nn.kind == .Element {
+														if nn.name == "p:cNvPr" {
+															name = GetAttrDirect(sNodesSl, sAttrsSl, nc, "name", "Shape")
+														} else if nn.name == "p:cNvSpPr" {
+															isTxBox = GetAttrDirect(sNodesSl, sAttrsSl, nc, "txBox", "0") == "1"
+														}
+													}
+													nc = nn.nextSibling
+												}
+											} else if scn.name == "p:spPr" {
+												var pc = scn.firstChild
+												for pc != xml.NO_NODE {
+													let pn = sNodesSl[pc as I64]
+													if pn.kind == .Element {
+														if pn.name == "a:xfrm" {
+															rect = ParseXfrmFromNode(sNodesSl, sAttrsSl, pc)
+														} else if pn.name == "a:prstGeom" {
+															prst = GetAttrDirect(sNodesSl, sAttrsSl, pc, "prst", "rect")
+														} else if pn.name == "a:solidFill" {
+															let clr = FindChildDirect(sNodesSl, pc, "a:srgbClr")
+															if clr != xml.NO_NODE {
+																fillHex = GetAttrDirect(sNodesSl, sAttrsSl, clr, "val", "")
+															}
+														} else if pn.name == "a:ln" {
+															borderHex = ParseSolidFillHexDirect(sNodesSl, sAttrsSl, pc)
+														}
+													}
+													pc = pn.nextSibling
+												}
+											} else if scn.name == "p:txBody" {
+												txBodyIdx = spChild
+											}
+										}
+										spChild = scn.nextSibling
+									}
+									if isTxBox {
+										let paras: List[SlideParagraph] = if txBodyIdx != xml.NO_NODE {
+											ParseParagraphsDirect(sDoc, sNodesSl, sAttrsSl, txBodyIdx)
+										} else {
+											[]
+										}
+										slide.elements.Push(.TextBoxEl(TextBox{
+											name: name
+											rect: rect
+											paragraphs: paras
+											fillHex: fillHex
+											borderHex: borderHex
+										}))
+									} else {
+										let text = if txBodyIdx != xml.NO_NODE {
+											ExtractTxBodyPlainDirect(sDoc, sNodesSl, txBodyIdx, true)
+										} else {
+											""
+										}
+										slide.elements.Push(.ShapeEl(Shape{
+											name: name
+											kind: ShapeKind.FromPrst(prst)
+											rect: rect
+											fillHex: fillHex
+											borderHex: borderHex
+											text: text
+										}))
+									}
+								} else if kNode.name == "p:graphicFrame" {
+									if let .Some(tbl) = ParseSlideTableDirect(sDoc, sNodesSl, sAttrsSl, kCur) {
+										slide.elements.Push(.TableEl(tbl))
+									}
+								} else if kNode.name == "p:pic" {
+									var alt = ""
+									var rid = ""
+									var rect = Rect{
+										x: 0
+										y: 0
+										w: 0
+										h: 0
+									}
+									var pc = kNode.firstChild
+									for pc != xml.NO_NODE {
+										let pn = sNodesSl[pc as I64]
+										if pn.kind == .Element {
+											if pn.name == "p:nvPicPr" {
+												let cNv = FindChildDirect(sNodesSl, pc, "p:cNvPr")
+												if cNv != xml.NO_NODE {
+													alt = GetAttrDirect(sNodesSl, sAttrsSl, cNv, "name", "")
+												}
+											} else if pn.name == "p:blipFill" {
+												let blip = FindChildDirect(sNodesSl, pc, "a:blip")
+												if blip != xml.NO_NODE {
+													rid = GetAttrDirect(sNodesSl, sAttrsSl, blip, "r:embed", "")
+												}
+											} else if pn.name == "p:spPr" {
+												let xf = FindChildDirect(sNodesSl, pc, "a:xfrm")
+												if xf != xml.NO_NODE {
+													rect = ParseXfrmFromNode(sNodesSl, sAttrsSl, xf)
+												}
+											}
+										}
+										pc = pn.nextSibling
+									}
+									if let .Some(rel) = FindRel(slideRelsSl, rid) {
+										let mPath = try ResolveRelTarget(sDir, rel.target)
+										let mBytes = try SafeReadBytesBudgeted(archive, mPath, limits, totalRead)
+										let isSvg = mPath.EndsWith(".svg")
+										slide.elements.Push(.ImageEl(SlideImage{
+											relId: rid
+											mediaName: FileNameOf(mPath)
+											contentType: if isSvg { "image/svg+xml" } else { "image/png" }
+											extension: if isSvg { "svg" } else { "png" }
+											data: mBytes
+											rect: rect
+											altText: alt
+										}))
+									}
 								}
 							}
-							slide.elements.Push(.ShapeEl(Shape{
-								name: name
-								kind: ShapeKind.FromPrst(prst)
-								rect: rect
-								fillHex: fillHex
-								borderHex: borderHex
-								text: text
-							}))
-						}
-					} else if tag == "p:graphicFrame" {
-						if let .Some(tbl) = ParseSlideTable(sDoc, kIdx) {
-							slide.elements.Push(.TableEl(tbl))
-						}
-					} else if tag == "p:pic" {
-						var alt = ""
-						if let .Some(nv) = sDoc.FindChild(kIdx, "p:nvPicPr") {
-							if let .Some(cNv) = sDoc.FindChild(nv, "p:cNvPr") {
-								alt = sDoc.GetAttributeOr(cNv, "name", "")
-							}
-						}
-						var rid = ""
-						if let .Some(bf) = sDoc.FindChild(kIdx, "p:blipFill") {
-							if let .Some(blip) = sDoc.FindChild(bf, "a:blip") {
-								rid = sDoc.GetAttributeOr(blip, "r:embed", "")
-							}
-						}
-						var rect = Rect{
-							x: 0
-							y: 0
-							w: 0
-							h: 0
-						}
-						if let .Some(spPr) = sDoc.FindChild(kIdx, "p:spPr") {
-							rect = ParseXfrmRect(sDoc, spPr, "a:xfrm")
-						}
-						if let .Some(rel) = FindRel(slideRels, rid) {
-							let mPath = try ResolveRelTarget(sDir, rel.target)
-							let mBytes = try SafeReadBytesBudgeted(archive, mPath, limits, totalRead)
-							let isSvg = mPath.EndsWith(".svg")
-							slide.elements.Push(.ImageEl(SlideImage{
-								relId: rid
-								mediaName: FileNameOf(mPath)
-								contentType: if isSvg { "image/svg+xml" } else { "image/png" }
-								extension: if isSvg { "svg" } else { "png" }
-								data: mBytes
-								rect: rect
-								altText: alt
-							}))
+							kCur = kNode.nextSibling
 						}
 					}
-					ki += 1
 				}
+				csCur = csNode.nextSibling
 			}
 		}
 		pres.slides.Push(slide)

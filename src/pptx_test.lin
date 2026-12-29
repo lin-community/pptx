@@ -578,3 +578,71 @@ fun TestPptxTempDirDiskRoundTrip(t: ^testing.Test) {
 	t.Assert(parsed.ExtractAllText().Contains("Saved Deck"))
 	t.Assert(parsed.ExtractAllText().Contains("Beta"))
 }
+
+@Test
+fun TestPptxInvalidXmlControlCharsAndPlainSlideRelsParity(t: ^testing.Test) {
+	// Illegal XML 1.0 control characters must fail closed in slide text, notes, and attributes.
+	var badTextPres = Presentation.New(.Ratio16x9)
+	var badSlide = Slide.New()
+	badSlide.AddTitle("bad\0title")
+	badTextPres.AddSlide(badSlide)
+	match badTextPres.ToBytes() {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.XmlError)
+		.Ok(_) => t.Fail("NUL byte in slide text must fail closed")
+	}
+
+	var badNotesPres = Presentation.New(.Ratio16x9)
+	var notesSlide = Slide.New()
+	notesSlide.SetNotes("bad\x0Bnotes")
+	badNotesPres.AddSlide(notesSlide)
+	match badNotesPres.ToBytes() {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.XmlError)
+		.Ok(_) => t.Fail("VT control char in notes must fail closed")
+	}
+
+	var badAttrPres = Presentation.New(.Ratio16x9)
+	var attrSlide = Slide.New()
+	attrSlide.AddShape(Shape{
+		name: "Bad\x0CShape"
+		rect: Rect{
+			x: 10
+			y: 10
+			w: 50
+			h: 50
+		}
+	})
+	badAttrPres.AddSlide(attrSlide)
+	match badAttrPres.ToBytes() {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.XmlError)
+		.Ok(_) => t.Fail("FF control char in XML attribute must fail closed")
+	}
+
+	// Plain slide (no notes, no images) uses PLAIN_SLIDE_RELS_XML and parses back cleanly.
+	var plainPres = Presentation.New(.Ratio4x3)
+	var s = Slide.New()
+	s.AddShape(Shape{
+		kind: .Ellipse
+		rect: Rect{
+			x: 20
+			y: 20
+			w: 120
+			h: 60
+		}
+		fillHex: "#10B981"
+		borderHex: "#047857"
+		text: "Badge"
+	})
+	plainPres.AddSlide(s)
+	let parsed = MustOk(t, ParsePptx(MustOk(t, plainPres.ToBytes())))
+	t.Equal(parsed.aspect.TypeAttr(), "screen4x3")
+	t.Equal(parsed.slides.Len(), 1)
+	t.Equal(parsed.slides[0].notes, "")
+	t.Equal(parsed.slides[0].elements.Len(), 1)
+	match parsed.slides[0].elements[0] {
+		.ShapeEl(sh) => {
+			t.Equal(sh.text, "Badge")
+			t.Equal(sh.borderHex, "047857")
+		}
+		_ => t.Fail("expected ShapeEl")
+	}
+}

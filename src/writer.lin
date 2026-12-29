@@ -1,12 +1,16 @@
-//! OOXML PresentationML (`.pptx`) archive writer reusing `zip` and `xml.XmlWriter`.
+//! OOXML PresentationML (`.pptx`) archive writer reusing `zip` and strict XML serialization.
 
-import xml
 import zip
 
-const P_NS: String = "http://schemas.openxmlformats.org/presentationml/2006/main"
-const A_NS: String = "http://schemas.openxmlformats.org/drawingml/2006/main"
-const R_NS: String = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-const RELS_NS: String = "http://schemas.openxmlformats.org/package/2006/relationships"
+const SLIDE_MASTER_XML: String = #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>"#
+
+const SLIDE_MASTER_RELS_XML: String = #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#
+
+const SLIDE_LAYOUT_XML: String = #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" type="blank"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>"#
+
+const SLIDE_LAYOUT_RELS_XML: String = #"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#
+
+const PLAIN_SLIDE_RELS_XML: String = SLIDE_MASTER_RELS_XML
 
 struct RelItem {
 	id: String
@@ -14,452 +18,378 @@ struct RelItem {
 	target: String
 }
 
+fun AppendI64(var sb: StringBuilder, v: I64) {
+	if v == 0 {
+		sb.AppendByte(b'0')
+		return
+	}
+	var n = v
+	if n < 0 {
+		sb.AppendByte(b'-')
+		n = -n
+	}
+	var buf: Array[U8, 24] = Array.Zero()
+	var pos: I64 = 24
+	for n > 0 {
+		pos -= 1
+		buf[pos] = b'0' + (n % 10) as U8
+		n = n / 10
+	}
+	sb.AppendSlice(buf.AsSlice()[pos..24])
+}
+
 fun WriteRelsXml(rels: List[RelItem]) -> String ! PptxError {
-	var xw = try NewXmlWriter()
-	try XwOk(xw.StartElement("Relationships", [xml.Attr("xmlns", RELS_NS)]))
+	let relsSl = rels.AsSlice()
+	var sb = StringBuilder.WithCapacity(180 + relsSl.Len() * 140)
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#)
 	var i: I64 = 0
-	for i < rels.Len() {
-		let r = rels[i]
-		try XwOk(xw.EmptyElement(
-			"Relationship",
-			[xml.Attr("Id", r.id), xml.Attr("Type", r.relType), xml.Attr("Target", r.target)],
-		))
+	for i < relsSl.Len() {
+		let r = relsSl[i]
+		sb.Append("<Relationship Id=\"")
+		sb.Append(r.id)
+		sb.Append(#"" Type=""#)
+		sb.Append(r.relType)
+		sb.Append(#"" Target=""#)
+		try AppendXmlAttr(var sb, r.target)
+		sb.Append("\"/>")
 		i += 1
 	}
-	try XwOk(xw.EndElementNamed("Relationships"))
-	XwFinish(xw)
+	sb.Append("</Relationships>")
+	.Ok(sb.Build())
 }
 
-fun WriteXfrm(var xw: xml.XmlWriter, rect: Rect) -> Unit ! PptxError {
-	try XwOk(xw.StartElementNoAttrs("a:xfrm"))
-	try XwOk(xw.EmptyElement("a:off", [xml.Attr("x", PxToEmu(rect.x).ToString()), xml.Attr("y", PxToEmu(rect.y).ToString())]))
-	try XwOk(xw.EmptyElement("a:ext", [xml.Attr("cx", PxToEmu(rect.w).ToString()), xml.Attr("cy", PxToEmu(rect.h).ToString())]))
-	try XwOk(xw.EndElementNamed("a:xfrm"))
+fun BuildNotesRelsXml(slideNum: I64) -> String {
+	var sb = StringBuilder.WithCapacity(260)
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide"#)
+	AppendI64(var sb, slideNum)
+	sb.Append(".xml\"/></Relationships>")
+	sb.Build()
+}
+
+fun WriteXfrmInto(var sb: StringBuilder, rect: Rect) {
+	sb.Append("<a:xfrm><a:off x=\"")
+	AppendI64(var sb, PxToEmu(rect.x))
+	sb.Append(#"" y=""#)
+	AppendI64(var sb, PxToEmu(rect.y))
+	sb.Append(#""/><a:ext cx=""#)
+	AppendI64(var sb, PxToEmu(rect.w))
+	sb.Append(#"" cy=""#)
+	AppendI64(var sb, PxToEmu(rect.h))
+	sb.Append("\"/></a:xfrm>")
+}
+
+fun WriteSolidFillInto(var sb: StringBuilder, colorHex: String) -> Unit ! PptxError {
+	sb.Append("<a:solidFill><a:srgbClr val=\"")
+	try AppendXmlAttr(var sb, CleanHexColor(colorHex))
+	sb.Append("\"/></a:solidFill>")
 	.Ok(.())
 }
 
-fun WriteSolidFill(var xw: xml.XmlWriter, colorHex: String) -> Unit ! PptxError {
-	try XwOk(xw.StartElementNoAttrs("a:solidFill"))
-	try XwOk(xw.EmptyElement("a:srgbClr", [xml.Attr("val", CleanHexColor(colorHex))]))
-	try XwOk(xw.EndElementNamed("a:solidFill"))
-	.Ok(.())
-}
-
-fun WriteRun(var xw: xml.XmlWriter, run: TextRun) -> Unit ! PptxError {
-	try XwOk(xw.StartElementNoAttrs("a:r"))
+fun WriteRunInto(var sb: StringBuilder, run: TextRun) -> Unit ! PptxError {
+	sb.Append("<a:r><a:rPr")
 	let s = run.style
-	let attrs: List[xml.XmlAttribute] = []
 	if s.bold {
-		attrs.Push(xml.Attr("b", "1"))
+		sb.Append(#" b="1""#)
 	}
 	if s.italic {
-		attrs.Push(xml.Attr("i", "1"))
+		sb.Append(#" i="1""#)
 	}
 	if s.underline {
-		attrs.Push(xml.Attr("u", "sng"))
+		sb.Append(#" u="sng""#)
 	}
 	if s.fontSizePt > 0 {
-		attrs.Push(xml.Attr("sz", (s.fontSizePt * 100).ToString()))
+		sb.Append(" sz=\"")
+		AppendI64(var sb, s.fontSizePt * 100)
+		sb.AppendByte(b'"')
 	}
-	try XwOk(xw.StartElement("a:rPr", attrs))
-	if s.colorHex.Len() > 0 {
-		try WriteSolidFill(var xw, s.colorHex)
+	if s.colorHex.Len() > 0 || s.fontFamily.Len() > 0 {
+		sb.AppendByte(b'>')
+		if s.colorHex.Len() > 0 {
+			try WriteSolidFillInto(var sb, s.colorHex)
+		}
+		if s.fontFamily.Len() > 0 {
+			sb.Append("<a:latin typeface=\"")
+			try AppendXmlAttr(var sb, s.fontFamily)
+			sb.Append("\"/>")
+		}
+		sb.Append("</a:rPr><a:t>")
+	} else {
+		sb.Append("/><a:t>")
 	}
-	if s.fontFamily.Len() > 0 {
-		try XwOk(xw.EmptyElement("a:latin", [xml.Attr("typeface", s.fontFamily)]))
-	}
-	try XwOk(xw.EndElementNamed("a:rPr"))
-	try XwOk(xw.StartElementNoAttrs("a:t"))
-	try XwOk(xw.WriteText(run.text))
-	try XwOk(xw.EndElementNamed("a:t"))
-	try XwOk(xw.EndElementNamed("a:r"))
+	try AppendXmlText(var sb, run.text)
+	sb.Append("</a:t></a:r>")
 	.Ok(.())
 }
 
-fun WriteTextBoxXml(var xw: xml.XmlWriter, id: I64, tb: TextBox) -> Unit ! PptxError {
-	try XwOk(xw.StartElementNoAttrs("p:sp"))
-	try XwOk(xw.StartElementNoAttrs("p:nvSpPr"))
-	try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", id.ToString()), xml.Attr("name", tb.name)]))
-	try XwOk(xw.EmptyElement("p:cNvSpPr", [xml.Attr("txBox", "1")]))
-	try XwOk(xw.EmptyElementNoAttrs("p:nvPr"))
-	try XwOk(xw.EndElementNamed("p:nvSpPr"))
-	try XwOk(xw.StartElementNoAttrs("p:spPr"))
-	try WriteXfrm(var xw, tb.rect)
-	try XwOk(xw.StartElement("a:prstGeom", [xml.Attr("prst", "rect")]))
-	try XwOk(xw.EmptyElementNoAttrs("a:avLst"))
-	try XwOk(xw.EndElementNamed("a:prstGeom"))
+fun WriteTextBoxXmlInto(var sb: StringBuilder, id: I64, tb: TextBox) -> Unit ! PptxError {
+	sb.Append("<p:sp><p:nvSpPr><p:cNvPr id=\"")
+	AppendI64(var sb, id)
+	sb.Append(#"" name=""#)
+	try AppendXmlAttr(var sb, tb.name)
+	sb.Append(#""/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>"#)
+	WriteXfrmInto(var sb, tb.rect)
+	sb.Append(#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#)
 	if tb.fillHex.Len() > 0 {
-		try WriteSolidFill(var xw, tb.fillHex)
+		try WriteSolidFillInto(var sb, tb.fillHex)
 	}
 	if tb.borderHex.Len() > 0 {
-		try XwOk(xw.StartElementNoAttrs("a:ln"))
-		try WriteSolidFill(var xw, tb.borderHex)
-		try XwOk(xw.EndElementNamed("a:ln"))
+		sb.Append("<a:ln>")
+		try WriteSolidFillInto(var sb, tb.borderHex)
+		sb.Append("</a:ln>")
 	}
-	try XwOk(xw.EndElementNamed("p:spPr"))
-	try XwOk(xw.StartElementNoAttrs("p:txBody"))
-	try XwOk(xw.EmptyElementNoAttrs("a:bodyPr"))
-	try XwOk(xw.EmptyElementNoAttrs("a:lstStyle"))
-	if tb.paragraphs.Len() == 0 {
-		try XwOk(xw.EmptyElementNoAttrs("a:p"))
+	sb.Append("</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>")
+	let parasSl = tb.paragraphs.AsSlice()
+	if parasSl.Len() == 0 {
+		sb.Append("<a:p/>")
 	} else {
 		var pi: I64 = 0
-		for pi < tb.paragraphs.Len() {
-			let p = tb.paragraphs[pi]
-			try XwOk(xw.StartElementNoAttrs("a:p"))
+		for pi < parasSl.Len() {
+			let p = parasSl[pi]
+			sb.Append("<a:p>")
 			let hasAlign = p.align.Len() > 0 && p.align != "l"
 			if hasAlign || p.bullet {
-				let pPrAttrs: List[xml.XmlAttribute] = []
+				sb.Append("<a:pPr")
 				if hasAlign {
-					pPrAttrs.Push(xml.Attr("algn", p.align))
+					sb.Append(" algn=\"")
+					try AppendXmlAttr(var sb, p.align)
+					sb.AppendByte(b'"')
 				}
 				if p.bullet {
-					try XwOk(xw.StartElement("a:pPr", pPrAttrs))
-					try XwOk(xw.EmptyElement("a:buChar", [xml.Attr("char", "•")]))
-					try XwOk(xw.EndElementNamed("a:pPr"))
+					sb.Append(#"><a:buChar char="•"/></a:pPr>"#)
 				} else {
-					try XwOk(xw.EmptyElement("a:pPr", pPrAttrs))
+					sb.Append("/>")
 				}
 			}
+			let runsSl = p.runs.AsSlice()
 			var ri: I64 = 0
-			for ri < p.runs.Len() {
-				try WriteRun(var xw, p.runs[ri])
+			for ri < runsSl.Len() {
+				try WriteRunInto(var sb, runsSl[ri])
 				ri += 1
 			}
-			try XwOk(xw.EndElementNamed("a:p"))
+			sb.Append("</a:p>")
 			pi += 1
 		}
 	}
-	try XwOk(xw.EndElementNamed("p:txBody"))
-	try XwOk(xw.EndElementNamed("p:sp"))
+	sb.Append("</p:txBody></p:sp>")
 	.Ok(.())
 }
 
-fun WriteShapeXml(var xw: xml.XmlWriter, id: I64, sh: Shape) -> Unit ! PptxError {
-	try XwOk(xw.StartElementNoAttrs("p:sp"))
-	try XwOk(xw.StartElementNoAttrs("p:nvSpPr"))
-	try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", id.ToString()), xml.Attr("name", sh.name)]))
-	try XwOk(xw.EmptyElementNoAttrs("p:cNvSpPr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:nvPr"))
-	try XwOk(xw.EndElementNamed("p:nvSpPr"))
-	try XwOk(xw.StartElementNoAttrs("p:spPr"))
-	try WriteXfrm(var xw, sh.rect)
-	try XwOk(xw.StartElement("a:prstGeom", [xml.Attr("prst", sh.kind.ToPrst())]))
-	try XwOk(xw.EmptyElementNoAttrs("a:avLst"))
-	try XwOk(xw.EndElementNamed("a:prstGeom"))
+fun WriteShapeXmlInto(var sb: StringBuilder, id: I64, sh: Shape) -> Unit ! PptxError {
+	sb.Append("<p:sp><p:nvSpPr><p:cNvPr id=\"")
+	AppendI64(var sb, id)
+	sb.Append(#"" name=""#)
+	try AppendXmlAttr(var sb, sh.name)
+	sb.Append("\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>")
+	WriteXfrmInto(var sb, sh.rect)
+	sb.Append("<a:prstGeom prst=\"")
+	sb.Append(sh.kind.ToPrst())
+	sb.Append("\"><a:avLst/></a:prstGeom>")
 	if sh.fillHex.Len() > 0 {
-		try WriteSolidFill(var xw, sh.fillHex)
+		try WriteSolidFillInto(var sb, sh.fillHex)
 	}
 	if sh.borderHex.Len() > 0 {
-		try XwOk(xw.StartElementNoAttrs("a:ln"))
-		try WriteSolidFill(var xw, sh.borderHex)
-		try XwOk(xw.EndElementNamed("a:ln"))
+		sb.Append("<a:ln>")
+		try WriteSolidFillInto(var sb, sh.borderHex)
+		sb.Append("</a:ln>")
 	}
-	try XwOk(xw.EndElementNamed("p:spPr"))
+	sb.Append("</p:spPr>")
 	if sh.text.Len() > 0 {
-		try XwOk(xw.StartElementNoAttrs("p:txBody"))
-		try XwOk(xw.EmptyElementNoAttrs("a:bodyPr"))
-		try XwOk(xw.EmptyElementNoAttrs("a:lstStyle"))
-		try XwOk(xw.StartElementNoAttrs("a:p"))
-		try WriteRun(var xw, TextRun.Plain(sh.text))
-		try XwOk(xw.EndElementNamed("a:p"))
-		try XwOk(xw.EndElementNamed("p:txBody"))
+		sb.Append("<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr/><a:t>")
+		try AppendXmlText(var sb, sh.text)
+		sb.Append("</a:t></a:r></a:p></p:txBody>")
 	}
-	try XwOk(xw.EndElementNamed("p:sp"))
+	sb.Append("</p:sp>")
 	.Ok(.())
 }
 
-fun WriteTableXml(var xw: xml.XmlWriter, id: I64, tbl: SlideTable) -> Unit ! PptxError {
-	try XwOk(xw.StartElementNoAttrs("p:graphicFrame"))
-	try XwOk(xw.StartElementNoAttrs("p:nvGraphicFramePr"))
-	try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", id.ToString()), xml.Attr("name", tbl.name)]))
-	try XwOk(xw.EmptyElementNoAttrs("p:cNvGraphicFramePr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:nvPr"))
-	try XwOk(xw.EndElementNamed("p:nvGraphicFramePr"))
-	try XwOk(xw.StartElementNoAttrs("p:xfrm"))
-	try XwOk(xw.EmptyElement(
-		"a:off",
-		[
-			xml.Attr("x", PxToEmu(tbl.rect.x).ToString()),
-			xml.Attr("y", PxToEmu(tbl.rect.y).ToString()),
-		],
-	))
-	try XwOk(xw.EmptyElement(
-		"a:ext",
-		[
-			xml.Attr("cx", PxToEmu(tbl.rect.w).ToString()),
-			xml.Attr("cy", PxToEmu(tbl.rect.h).ToString()),
-		],
-	))
-	try XwOk(xw.EndElementNamed("p:xfrm"))
-	try XwOk(xw.StartElementNoAttrs("a:graphic"))
-	try XwOk(xw.StartElement("a:graphicData", [xml.Attr("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")]))
-	try XwOk(xw.StartElementNoAttrs("a:tbl"))
-	try XwOk(xw.StartElementNoAttrs("a:tblGrid"))
+fun WriteTableXmlInto(var sb: StringBuilder, id: I64, tbl: SlideTable) -> Unit ! PptxError {
+	sb.Append("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"")
+	AppendI64(var sb, id)
+	sb.Append(#"" name=""#)
+	try AppendXmlAttr(var sb, tbl.name)
+	sb.Append(#""/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=""#)
+	AppendI64(var sb, PxToEmu(tbl.rect.x))
+	sb.Append(#"" y=""#)
+	AppendI64(var sb, PxToEmu(tbl.rect.y))
+	sb.Append(#""/><a:ext cx=""#)
+	AppendI64(var sb, PxToEmu(tbl.rect.w))
+	sb.Append(#"" cy=""#)
+	AppendI64(var sb, PxToEmu(tbl.rect.h))
+	sb.Append(#""/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid>"#)
+	let rowsSl = tbl.rows.AsSlice()
 	var maxCols: I64 = 0
 	var rIdx: I64 = 0
-	for rIdx < tbl.rows.Len() {
-		if tbl.rows[rIdx].cells.Len() > maxCols {
-			maxCols = tbl.rows[rIdx].cells.Len()
+	for rIdx < rowsSl.Len() {
+		if rowsSl[rIdx].cells.Len() > maxCols {
+			maxCols = rowsSl[rIdx].cells.Len()
 		}
 		rIdx += 1
 	}
+	let colWidthsSl = tbl.colWidthsPx.AsSlice()
 	var ci: I64 = 0
 	for ci < maxCols {
-		let colPx = if ci < tbl.colWidthsPx.Len() && tbl.colWidthsPx[ci] > 0 {
-			tbl.colWidthsPx[ci]
+		let colPx = if ci < colWidthsSl.Len() && colWidthsSl[ci] > 0 {
+			colWidthsSl[ci]
 		} else if maxCols > 0 {
 			tbl.rect.w / maxCols
 		} else {
 			120
 		}
-		try XwOk(xw.EmptyElement("a:gridCol", [xml.Attr("w", PxToEmu(colPx).ToString())]))
+		sb.Append("<a:gridCol w=\"")
+		AppendI64(var sb, PxToEmu(colPx))
+		sb.Append("\"/>")
 		ci += 1
 	}
-	try XwOk(xw.EndElementNamed("a:tblGrid"))
-	let rowH = if tbl.rows.Len() > 0 {
-		tbl.rect.h / tbl.rows.Len()
+	sb.Append("</a:tblGrid>")
+	let rowH = if rowsSl.Len() > 0 {
+		tbl.rect.h / rowsSl.Len()
 	} else {
 		40
 	}
+	let rowHEmu = PxToEmu(rowH)
 	var ri: I64 = 0
-	for ri < tbl.rows.Len() {
-		let row = tbl.rows[ri]
-		try XwOk(xw.StartElement("a:tr", [xml.Attr("h", PxToEmu(rowH).ToString())]))
+	for ri < rowsSl.Len() {
+		let cellsSl = rowsSl[ri].cells.AsSlice()
+		sb.Append("<a:tr h=\"")
+		AppendI64(var sb, rowHEmu)
+		sb.Append("\">")
 		var j: I64 = 0
-		for j < row.cells.Len() {
-			let cell = row.cells[j]
-			try XwOk(xw.StartElementNoAttrs("a:tc"))
-			try XwOk(xw.StartElementNoAttrs("a:txBody"))
-			try XwOk(xw.EmptyElementNoAttrs("a:bodyPr"))
-			try XwOk(xw.EmptyElementNoAttrs("a:lstStyle"))
-			try XwOk(xw.StartElementNoAttrs("a:p"))
-			try WriteRun(var xw, TextRun.Styled(cell.text, RunStyle{ bold: cell.bold }))
-			try XwOk(xw.EndElementNamed("a:p"))
-			try XwOk(xw.EndElementNamed("a:txBody"))
-			if cell.bgHex.Len() > 0 {
-				try XwOk(xw.StartElementNoAttrs("a:tcPr"))
-				try WriteSolidFill(var xw, cell.bgHex)
-				try XwOk(xw.EndElementNamed("a:tcPr"))
+		for j < cellsSl.Len() {
+			let cell = cellsSl[j]
+			if cell.bold {
+				sb.Append(#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr b="1"/><a:t>"#)
+			} else {
+				sb.Append("<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr/><a:t>")
 			}
-			try XwOk(xw.EndElementNamed("a:tc"))
+			try AppendXmlText(var sb, cell.text)
+			sb.Append("</a:t></a:r></a:p></a:txBody>")
+			if cell.bgHex.Len() > 0 {
+				sb.Append("<a:tcPr>")
+				try WriteSolidFillInto(var sb, cell.bgHex)
+				sb.Append("</a:tcPr>")
+			}
+			sb.Append("</a:tc>")
 			j += 1
 		}
-		try XwOk(xw.EndElementNamed("a:tr"))
+		sb.Append("</a:tr>")
 		ri += 1
 	}
-	try XwOk(xw.EndElementNamed("a:tbl"))
-	try XwOk(xw.EndElementNamed("a:graphicData"))
-	try XwOk(xw.EndElementNamed("a:graphic"))
-	try XwOk(xw.EndElementNamed("p:graphicFrame"))
+	sb.Append("</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
 	.Ok(.())
 }
 
-fun WritePicXml(var xw: xml.XmlWriter, id: I64, img: SlideImage, rid: String) -> Unit ! PptxError {
-	try XwOk(xw.StartElementNoAttrs("p:pic"))
-	try XwOk(xw.StartElementNoAttrs("p:nvPicPr"))
-	try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", id.ToString()), xml.Attr("name", img.altText)]))
-	try XwOk(xw.EmptyElementNoAttrs("p:cNvPicPr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:nvPr"))
-	try XwOk(xw.EndElementNamed("p:nvPicPr"))
-	try XwOk(xw.StartElementNoAttrs("p:blipFill"))
-	try XwOk(xw.EmptyElement("a:blip", [xml.Attr("r:embed", rid)]))
-	try XwOk(xw.StartElementNoAttrs("a:stretch"))
-	try XwOk(xw.EmptyElementNoAttrs("a:fillRect"))
-	try XwOk(xw.EndElementNamed("a:stretch"))
-	try XwOk(xw.EndElementNamed("p:blipFill"))
-	try XwOk(xw.StartElementNoAttrs("p:spPr"))
-	try WriteXfrm(var xw, img.rect)
-	try XwOk(xw.StartElement("a:prstGeom", [xml.Attr("prst", "rect")]))
-	try XwOk(xw.EmptyElementNoAttrs("a:avLst"))
-	try XwOk(xw.EndElementNamed("a:prstGeom"))
-	try XwOk(xw.EndElementNamed("p:spPr"))
-	try XwOk(xw.EndElementNamed("p:pic"))
+fun WritePicXmlInto(var sb: StringBuilder, id: I64, img: SlideImage, rid: String) -> Unit ! PptxError {
+	sb.Append("<p:pic><p:nvPicPr><p:cNvPr id=\"")
+	AppendI64(var sb, id)
+	sb.Append(#"" name=""#)
+	try AppendXmlAttr(var sb, img.altText)
+	sb.Append(#""/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=""#)
+	sb.Append(rid)
+	sb.Append("\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>")
+	WriteXfrmInto(var sb, img.rect)
+	sb.Append(#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#)
 	.Ok(.())
-}
-
-fun BuildSlideMasterXml() -> String ! PptxError {
-	var xw = try NewXmlWriter()
-	try XwOk(xw.StartElement("p:sldMaster", [xml.Attr("xmlns:p", P_NS), xml.Attr("xmlns:a", A_NS), xml.Attr("xmlns:r", R_NS)]))
-	try XwOk(xw.StartElementNoAttrs("p:cSld"))
-	try XwOk(xw.StartElementNoAttrs("p:spTree"))
-	try XwOk(xw.StartElementNoAttrs("p:nvGrpSpPr"))
-	try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", "1"), xml.Attr("name", "")]))
-	try XwOk(xw.EmptyElementNoAttrs("p:cNvGrpSpPr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:nvPr"))
-	try XwOk(xw.EndElementNamed("p:nvGrpSpPr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:grpSpPr"))
-	try XwOk(xw.EndElementNamed("p:spTree"))
-	try XwOk(xw.EndElementNamed("p:cSld"))
-	try XwOk(xw.StartElementNoAttrs("p:sldLayoutIdLst"))
-	try XwOk(xw.EmptyElement("p:sldLayoutId", [xml.Attr("id", "2147483649"), xml.Attr("r:id", "rId1")]))
-	try XwOk(xw.EndElementNamed("p:sldLayoutIdLst"))
-	try XwOk(xw.EndElementNamed("p:sldMaster"))
-	XwFinish(xw)
-}
-
-fun BuildSlideLayoutXml() -> String ! PptxError {
-	var xw = try NewXmlWriter()
-	try XwOk(xw.StartElement("p:sldLayout", [
-		xml.Attr("xmlns:p", P_NS), xml.Attr("xmlns:a", A_NS), xml.Attr("xmlns:r", R_NS),
-		xml.Attr("type", "blank"),
-	]))
-	try XwOk(xw.StartElementNoAttrs("p:cSld"))
-	try XwOk(xw.StartElementNoAttrs("p:spTree"))
-	try XwOk(xw.StartElementNoAttrs("p:nvGrpSpPr"))
-	try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", "1"), xml.Attr("name", "")]))
-	try XwOk(xw.EmptyElementNoAttrs("p:cNvGrpSpPr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:nvPr"))
-	try XwOk(xw.EndElementNamed("p:nvGrpSpPr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:grpSpPr"))
-	try XwOk(xw.EndElementNamed("p:spTree"))
-	try XwOk(xw.EndElementNamed("p:cSld"))
-	try XwOk(xw.EndElementNamed("p:sldLayout"))
-	XwFinish(xw)
 }
 
 fun BuildNotesXml(notesText: String) -> String ! PptxError {
-	var xw = try NewXmlWriter()
-	try XwOk(xw.StartElement("p:notes", [xml.Attr("xmlns:p", P_NS), xml.Attr("xmlns:a", A_NS), xml.Attr("xmlns:r", R_NS)]))
-	try XwOk(xw.StartElementNoAttrs("p:cSld"))
-	try XwOk(xw.StartElementNoAttrs("p:spTree"))
-	try XwOk(xw.StartElementNoAttrs("p:nvGrpSpPr"))
-	try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", "1"), xml.Attr("name", "")]))
-	try XwOk(xw.EmptyElementNoAttrs("p:cNvGrpSpPr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:nvPr"))
-	try XwOk(xw.EndElementNamed("p:nvGrpSpPr"))
-	try XwOk(xw.EmptyElementNoAttrs("p:grpSpPr"))
-	try XwOk(xw.StartElementNoAttrs("p:sp"))
-	try XwOk(xw.StartElementNoAttrs("p:nvSpPr"))
-	try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", "2"), xml.Attr("name", "Notes")]))
-	try XwOk(xw.EmptyElementNoAttrs("p:cNvSpPr"))
-	try XwOk(xw.StartElementNoAttrs("p:nvPr"))
-	try XwOk(xw.EmptyElement("p:ph", [xml.Attr("type", "body")]))
-	try XwOk(xw.EndElementNamed("p:nvPr"))
-	try XwOk(xw.EndElementNamed("p:nvSpPr"))
-	try XwOk(xw.StartElementNoAttrs("p:spPr"))
-	try XwOk(xw.EndElementNamed("p:spPr"))
-	try XwOk(xw.StartElementNoAttrs("p:txBody"))
-	try XwOk(xw.EmptyElementNoAttrs("a:bodyPr"))
-	try XwOk(xw.EmptyElementNoAttrs("a:lstStyle"))
-	try XwOk(xw.StartElementNoAttrs("a:p"))
-	try WriteRun(var xw, TextRun.Plain(notesText))
-	try XwOk(xw.EndElementNamed("a:p"))
-	try XwOk(xw.EndElementNamed("p:txBody"))
-	try XwOk(xw.EndElementNamed("p:sp"))
-	try XwOk(xw.EndElementNamed("p:spTree"))
-	try XwOk(xw.EndElementNamed("p:cSld"))
-	try XwOk(xw.EndElementNamed("p:notes"))
-	XwFinish(xw)
+	var sb = StringBuilder.WithCapacity(560 + notesText.Len())
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr/><a:t>"#)
+	try AppendXmlText(var sb, notesText)
+	sb.Append("</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>")
+	.Ok(sb.Build())
 }
 
-fun BuildPresentationXml(pres: Presentation) -> String ! PptxError {
-	var xw = try NewXmlWriter()
-	try XwOk(xw.StartElement("p:presentation", [xml.Attr("xmlns:p", P_NS), xml.Attr("xmlns:a", A_NS), xml.Attr("xmlns:r", R_NS)]))
-	try XwOk(xw.StartElementNoAttrs("p:sldMasterIdLst"))
-	try XwOk(xw.EmptyElement("p:sldMasterId", [xml.Attr("id", "2147483648"), xml.Attr("r:id", "rId1")]))
-	try XwOk(xw.EndElementNamed("p:sldMasterIdLst"))
-	try XwOk(xw.StartElementNoAttrs("p:sldIdLst"))
+fun BuildPresentationXml(pres: Presentation) -> String {
+	let n = pres.slides.Len()
+	var sb = StringBuilder.WithCapacity(480 + n * 44)
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>"#)
 	var si: I64 = 0
-	for si < pres.slides.Len() {
-		let sldId = (256 + si).ToString()
-		let rId = "rId${2 + si}"
-		try XwOk(xw.EmptyElement("p:sldId", [xml.Attr("id", sldId), xml.Attr("r:id", rId)]))
+	for si < n {
+		sb.Append("<p:sldId id=\"")
+		AppendI64(var sb, 256 + si)
+		sb.Append(#"" r:id="rId"#)
+		AppendI64(var sb, 2 + si)
+		sb.Append("\"/>")
 		si += 1
 	}
-	try XwOk(xw.EndElementNamed("p:sldIdLst"))
-	try XwOk(xw.EmptyElement("p:sldSz", [
-		xml.Attr("cx", pres.aspect.WidthEmu().ToString()),
-		xml.Attr("cy", pres.aspect.HeightEmu().ToString()),
-		xml.Attr("type", pres.aspect.TypeAttr()),
-	]))
-	try XwOk(xw.EmptyElement("p:notesSz", [xml.Attr("cx", "6858000"), xml.Attr("cy", "9144000")]))
-	try XwOk(xw.EndElementNamed("p:presentation"))
-	XwFinish(xw)
+	sb.Append("</p:sldIdLst><p:sldSz cx=\"")
+	AppendI64(var sb, pres.aspect.WidthEmu())
+	sb.Append(#"" cy=""#)
+	AppendI64(var sb, pres.aspect.HeightEmu())
+	sb.Append(#"" type=""#)
+	sb.Append(pres.aspect.TypeAttr())
+	sb.Append(#""/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>"#)
+	sb.Build()
 }
 
-fun BuildContentTypesXml(slideCount: I64, notesIndices: List[I64], hasPng: Bool, hasSvg: Bool) -> String ! PptxError {
-	var xw = try NewXmlWriter()
-	try XwOk(xw.StartElement("Types", [xml.Attr("xmlns", "http://schemas.openxmlformats.org/package/2006/content-types")]))
-	try XwOk(xw.EmptyElement("Default", [
-		xml.Attr("Extension", "rels"),
-		xml.Attr("ContentType", "application/vnd.openxmlformats-package.relationships+xml"),
-	]))
-	try XwOk(xw.EmptyElement("Default", [xml.Attr("Extension", "xml"), xml.Attr("ContentType", "application/xml")]))
+fun BuildContentTypesXml(slideCount: I64, notesIndices: List[I64], hasPng: Bool, hasSvg: Bool) -> String {
+	let notesSl = notesIndices.AsSlice()
+	var sb = StringBuilder.WithCapacity(1100 + (slideCount + notesSl.Len()) * 130)
+	sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>"#)
 	if hasPng {
-		try XwOk(xw.EmptyElement("Default", [xml.Attr("Extension", "png"), xml.Attr("ContentType", "image/png")]))
+		sb.Append(#"<Default Extension="png" ContentType="image/png"/>"#)
 	}
 	if hasSvg {
-		try XwOk(xw.EmptyElement("Default", [xml.Attr("Extension", "svg"), xml.Attr("ContentType", "image/svg+xml")]))
+		sb.Append(#"<Default Extension="svg" ContentType="image/svg+xml"/>"#)
 	}
-	try XwOk(xw.EmptyElement("Override", [
-		xml.Attr("PartName", "/ppt/presentation.xml"),
-		xml.Attr("ContentType", "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
-	]))
-	try XwOk(xw.EmptyElement("Override", [
-		xml.Attr("PartName", "/ppt/slideMasters/slideMaster1.xml"),
-		xml.Attr("ContentType", "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"),
-	]))
-	try XwOk(xw.EmptyElement("Override", [
-		xml.Attr("PartName", "/ppt/slideLayouts/slideLayout1.xml"),
-		xml.Attr("ContentType", "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"),
-	]))
-	try XwOk(xw.EmptyElement("Override", [
-		xml.Attr("PartName", "/docProps/core.xml"),
-		xml.Attr("ContentType", "application/vnd.openxmlformats-package.core-properties+xml"),
-	]))
+	sb.Append(#"<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#)
 	var i: I64 = 1
 	for i <= slideCount {
-		try XwOk(xw.EmptyElement("Override", [
-			xml.Attr("PartName", "/ppt/slides/slide${i}.xml"),
-			xml.Attr("ContentType", "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"),
-		]))
+		sb.Append("<Override PartName=\"/ppt/slides/slide")
+		AppendI64(var sb, i)
+		sb.Append(#".xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"#)
 		i += 1
 	}
 	var ni: I64 = 0
-	for ni < notesIndices.Len() {
-		let idx = notesIndices[ni]
-		try XwOk(xw.EmptyElement("Override", [
-			xml.Attr("PartName", "/ppt/notesSlides/notesSlide${idx}.xml"),
-			xml.Attr("ContentType", "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"),
-		]))
+	for ni < notesSl.Len() {
+		sb.Append("<Override PartName=\"/ppt/notesSlides/notesSlide")
+		AppendI64(var sb, notesSl[ni])
+		sb.Append(#".xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>"#)
 		ni += 1
 	}
-	try XwOk(xw.EndElementNamed("Types"))
-	XwFinish(xw)
+	sb.Append("</Types>")
+	sb.Build()
+}
+
+fun AddStaticXmlPart(var w: zip.Writer, name: String, xmlText: String) -> Unit ! PptxError {
+	match w.AddSlice(name, xmlText.Bytes(), zip.METHOD_DEFLATE) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(PptxError.New(.ZipError, e.ToString()))
+	}
 }
 
 def Presentation {
 	/// Serializes this `Presentation` into a valid OOXML `.pptx` ZIP archive byte buffer.
 	pub fun ToBytes(self) -> List[U8] ! PptxError {
-		var zw = zip.Writer.New()
+		let slidesSl = self.slides.AsSlice()
+		let slideCount = slidesSl.Len()
+		var zw = zip.Writer.WithCapacity(8192 + slideCount * 2048, 12 + slideCount * 4)
+		zw.SetCompressionLevel(1)
 		var hasPng = false
 		var hasSvg = false
-		let notesIndices: List[I64] = []
+		let notesIndices = List[I64].WithCapacity(slideCount)
 		var mediaSeq: I64 = 1
-		let presRels: List[RelItem] = [
-			RelItem{
-				id: "rId1"
-				relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster"
-				target: "slideMasters/slideMaster1.xml"
-			},
-		]
+		let presRels = List[RelItem].WithCapacity(1 + slideCount)
+		presRels.Push(RelItem{
+			id: "rId1"
+			relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster"
+			target: "slideMasters/slideMaster1.xml"
+		})
 		var si: I64 = 0
-		for si < self.slides.Len() {
+		for si < slideCount {
 			let slideNum = si + 1
-			let slide = self.slides[si]
+			let slide = slidesSl[si]
 			presRels.Push(RelItem{
 				id: "rId${2 + si}"
 				relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
 				target: "slides/slide${slideNum}.xml"
 			})
-			let slideRels: List[RelItem] = [
-				RelItem{
-					id: "rId1"
-					relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
-					target: "../slideLayouts/slideLayout1.xml"
-				},
-			]
+			let slideRels = List[RelItem].WithCapacity(4)
+			slideRels.Push(RelItem{
+				id: "rId1"
+				relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
+				target: "../slideLayouts/slideLayout1.xml"
+			})
 			var nextRid: I64 = 2
 			if slide.notes.Len() > 0 {
 				notesIndices.Push(slideNum)
@@ -469,39 +399,29 @@ def Presentation {
 					target: "../notesSlides/notesSlide${slideNum}.xml"
 				})
 				nextRid += 1
-				try AddXmlPart(var zw, "ppt/notesSlides/notesSlide${slideNum}.xml", try BuildNotesXml(slide.notes))
-				try AddXmlPart(var zw, "ppt/notesSlides/_rels/notesSlide${slideNum}.xml.rels", try WriteRelsXml([
-					RelItem{
-						id: "rId1"
-						relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
-						target: "../slides/slide${slideNum}.xml"
-					},
-				]))
+				try AddStaticXmlPart(var zw, "ppt/notesSlides/notesSlide${slideNum}.xml", try BuildNotesXml(slide.notes))
+				try AddStaticXmlPart(
+					var zw,
+					"ppt/notesSlides/_rels/notesSlide${slideNum}.xml.rels",
+					BuildNotesRelsXml(slideNum),
+				)
 			}
-			var xw = try NewXmlWriter()
-			try XwOk(xw.StartElement("p:sld", [xml.Attr("xmlns:p", P_NS), xml.Attr("xmlns:a", A_NS), xml.Attr("xmlns:r", R_NS)]))
-			try XwOk(xw.StartElementNoAttrs("p:cSld"))
+			let elemsSl = slide.elements.AsSlice()
+			var sb = StringBuilder.WithCapacity(512 + elemsSl.Len() * 384)
+			sb.Append(#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld>"#)
 			if slide.backgroundHex.Len() > 0 {
-				try XwOk(xw.StartElementNoAttrs("p:bg"))
-				try XwOk(xw.StartElementNoAttrs("p:bgPr"))
-				try WriteSolidFill(var xw, slide.backgroundHex)
-				try XwOk(xw.EndElementNamed("p:bgPr"))
-				try XwOk(xw.EndElementNamed("p:bg"))
+				sb.Append("<p:bg><p:bgPr>")
+				try WriteSolidFillInto(var sb, slide.backgroundHex)
+				sb.Append("</p:bgPr></p:bg>")
 			}
-			try XwOk(xw.StartElementNoAttrs("p:spTree"))
-			try XwOk(xw.StartElementNoAttrs("p:nvGrpSpPr"))
-			try XwOk(xw.EmptyElement("p:cNvPr", [xml.Attr("id", "1"), xml.Attr("name", "")]))
-			try XwOk(xw.EmptyElementNoAttrs("p:cNvGrpSpPr"))
-			try XwOk(xw.EmptyElementNoAttrs("p:nvPr"))
-			try XwOk(xw.EndElementNamed("p:nvGrpSpPr"))
-			try XwOk(xw.EmptyElementNoAttrs("p:grpSpPr"))
+			sb.Append(#"<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"#)
 			var shapeId: I64 = 2
 			var ei: I64 = 0
-			for ei < slide.elements.Len() {
-				match slide.elements[ei] {
-					.TextBoxEl(tb) => try WriteTextBoxXml(var xw, shapeId, tb)
-					.ShapeEl(sh) => try WriteShapeXml(var xw, shapeId, sh)
-					.TableEl(tbl) => try WriteTableXml(var xw, shapeId, tbl)
+			for ei < elemsSl.Len() {
+				match elemsSl[ei] {
+					.TextBoxEl(tb) => try WriteTextBoxXmlInto(var sb, shapeId, tb)
+					.ShapeEl(sh) => try WriteShapeXmlInto(var sb, shapeId, sh)
+					.TableEl(tbl) => try WriteTableXmlInto(var sb, shapeId, tbl)
 					.ImageEl(img) => {
 						let ext = if img.extension == "svg" { "svg" } else { "png" }
 						if ext == "svg" {
@@ -519,44 +439,31 @@ def Presentation {
 							target: "../media/${mName}"
 						})
 						try AddMediaPart(var zw, "ppt/media/${mName}", img.data, ext == "svg")
-						try WritePicXml(var xw, shapeId, img, rid)
+						try WritePicXmlInto(var sb, shapeId, img, rid)
 					}
 				}
 				shapeId += 1
 				ei += 1
 			}
-			try XwOk(xw.EndElementNamed("p:spTree"))
-			try XwOk(xw.EndElementNamed("p:cSld"))
-			try XwOk(xw.EndElementNamed("p:sld"))
-			try AddXmlPart(var zw, "ppt/slides/slide${slideNum}.xml", try XwFinish(xw))
-			try AddXmlPart(var zw, "ppt/slides/_rels/slide${slideNum}.xml.rels", try WriteRelsXml(slideRels))
+			sb.Append("</p:spTree></p:cSld></p:sld>")
+			try AddStaticXmlPart(var zw, "ppt/slides/slide${slideNum}.xml", sb.Build())
+			let slideRelsXml = if slideRels.Len() == 1 {
+				PLAIN_SLIDE_RELS_XML
+			} else {
+				try WriteRelsXml(slideRels)
+			}
+			try AddStaticXmlPart(var zw, "ppt/slides/_rels/slide${slideNum}.xml.rels", slideRelsXml)
 			si += 1
 		}
-		try AddXmlPart(
-			var zw,
-			"[Content_Types].xml",
-			try BuildContentTypesXml(self.slides.Len(), notesIndices, hasPng, hasSvg),
-		)
-		try AddXmlPart(var zw, "_rels/.rels", try BuildRootRelsXml())
-		try AddXmlPart(var zw, "docProps/core.xml", try BuildCorePropsXml(self.metadata))
-		try AddXmlPart(var zw, "ppt/presentation.xml", try BuildPresentationXml(self))
-		try AddXmlPart(var zw, "ppt/_rels/presentation.xml.rels", try WriteRelsXml(presRels))
-		try AddXmlPart(var zw, "ppt/slideMasters/slideMaster1.xml", try BuildSlideMasterXml())
-		try AddXmlPart(var zw, "ppt/slideMasters/_rels/slideMaster1.xml.rels", try WriteRelsXml([
-			RelItem{
-				id: "rId1"
-				relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
-				target: "../slideLayouts/slideLayout1.xml"
-			},
-		]))
-		try AddXmlPart(var zw, "ppt/slideLayouts/slideLayout1.xml", try BuildSlideLayoutXml())
-		try AddXmlPart(var zw, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", try WriteRelsXml([
-			RelItem{
-				id: "rId1"
-				relType: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster"
-				target: "../slideMasters/slideMaster1.xml"
-			},
-		]))
+		try AddStaticXmlPart(var zw, "[Content_Types].xml", BuildContentTypesXml(slideCount, notesIndices, hasPng, hasSvg))
+		try AddStaticXmlPart(var zw, "_rels/.rels", ROOT_RELS_XML)
+		try AddStaticXmlPart(var zw, "docProps/core.xml", try BuildCorePropsXml(self.metadata))
+		try AddStaticXmlPart(var zw, "ppt/presentation.xml", BuildPresentationXml(self))
+		try AddStaticXmlPart(var zw, "ppt/_rels/presentation.xml.rels", try WriteRelsXml(presRels))
+		try AddStaticXmlPart(var zw, "ppt/slideMasters/slideMaster1.xml", SLIDE_MASTER_XML)
+		try AddStaticXmlPart(var zw, "ppt/slideMasters/_rels/slideMaster1.xml.rels", SLIDE_MASTER_RELS_XML)
+		try AddStaticXmlPart(var zw, "ppt/slideLayouts/slideLayout1.xml", SLIDE_LAYOUT_XML)
+		try AddStaticXmlPart(var zw, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", SLIDE_LAYOUT_RELS_XML)
 		match zw.Finish() {
 			.Ok(b) => .Ok(b)
 			.Err(e) => .Err(PptxError.New(.ZipError, e.ToString()))
