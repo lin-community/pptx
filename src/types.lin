@@ -1,0 +1,356 @@
+//! Public presentation model types for OOXML PresentationML (`.pptx`).
+
+import chart
+import image
+
+/// Standard slide aspect ratios.
+pub enum SlideAspect {
+	Ratio16x9
+	Ratio4x3
+}
+
+def SlideAspect {
+	pub fun WidthEmu(self) -> I64 {
+		match self {
+			.Ratio16x9 => 12192000 // 1280 px
+			.Ratio4x3 => 9144000 // 960 px
+		}
+	}
+
+	pub fun HeightEmu(self) -> I64 {
+		6858000 // 720 px
+	}
+
+	pub fun TypeAttr(self) -> String {
+		match self {
+			.Ratio16x9 => "screen16x9"
+			.Ratio4x3 => "screen4x3"
+		}
+	}
+}
+
+/// Slide geometry rectangle measured in 96-DPI pixels.
+pub struct Rect {
+	pub x: I64
+	pub y: I64
+	pub w: I64
+	pub h: I64
+}
+
+/// Character-level text run formatting options.
+pub struct RunStyle {
+	pub bold: Bool = false
+	pub italic: Bool = false
+	pub underline: Bool = false
+	pub colorHex: String = ""
+	pub fontSizePt: I64 = 0
+	pub fontFamily: String = ""
+}
+
+/// A styled text run inside a slide paragraph.
+pub struct TextRun {
+	pub text: String
+	pub style: RunStyle = RunStyle{}
+}
+
+def TextRun {
+	pub fun Plain(text: String) -> TextRun {
+		TextRun{ text: text }
+	}
+
+	pub fun Styled(text: String, style: RunStyle) -> TextRun {
+		TextRun{ text: text; style: style }
+	}
+}
+
+/// Paragraph inside a text box or shape.
+pub struct SlideParagraph {
+	pub runs: List[TextRun] = []
+	pub align: String = "l"
+}
+
+def SlideParagraph {
+	pub fun Text(text: String) -> SlideParagraph {
+		SlideParagraph{ runs: [TextRun.Plain(text)] }
+	}
+
+	pub fun PlainText(self) -> String {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < self.runs.Len() {
+			sb.Append(self.runs[i].text)
+			i += 1
+		}
+		sb.Build()
+	}
+}
+
+/// Positioned text box containing styled paragraphs.
+pub struct TextBox {
+	pub name: String = "TextBox"
+	pub rect: Rect
+	pub paragraphs: List[SlideParagraph] = []
+	pub fillHex: String = ""
+	pub borderHex: String = ""
+}
+
+def TextBox {
+	pub fun PlainText(self) -> String {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < self.paragraphs.Len() {
+			if i > 0 {
+				sb.Append("\n")
+			}
+			sb.Append(self.paragraphs[i].PlainText())
+			i += 1
+		}
+		sb.Build()
+	}
+}
+
+/// Built-in DrawingML preset geometry kinds.
+pub enum ShapeKind {
+	Rect
+	RoundRect
+	Ellipse
+}
+
+def ShapeKind {
+	pub fun ToPrst(self) -> String {
+		match self {
+			.Rect => "rect"
+			.RoundRect => "roundRect"
+			.Ellipse => "ellipse"
+		}
+	}
+
+	pub fun FromPrst(val: String) -> ShapeKind {
+		if val == "roundRect" {
+			.RoundRect
+		} else if val == "ellipse" {
+			.Ellipse
+		} else {
+			.Rect
+		}
+	}
+}
+
+/// Geometric shape element with optional label text and fill/stroke hex colors.
+pub struct Shape {
+	pub name: String = "Shape"
+	pub kind: ShapeKind = .Rect
+	pub rect: Rect
+	pub fillHex: String = "0EA5E9"
+	pub borderHex: String = ""
+	pub text: String = ""
+}
+
+/// Table cell inside a slide table.
+pub struct SlideTableCell {
+	pub text: String
+	pub bgHex: String = ""
+	pub bold: Bool = false
+}
+
+/// Table row inside a slide table.
+pub struct SlideTableRow {
+	pub cells: List[SlideTableCell] = []
+}
+
+/// DrawingML table element (`<a:tbl>`).
+pub struct SlideTable {
+	pub name: String = "Table"
+	pub rect: Rect
+	pub rows: List[SlideTableRow] = []
+	pub colWidthsPx: List[I64] = []
+}
+
+/// Embedded PNG or SVG image/chart placed on a slide (`<p:pic>`).
+pub struct SlideImage {
+	pub relId: String = ""
+	pub mediaName: String = ""
+	pub contentType: String = "image/png"
+	pub extension: String = "png"
+	pub data: List[U8] = []
+	pub rect: Rect
+	pub altText: String = ""
+}
+
+/// Any element placed inside a slide's `<p:spTree>`.
+pub enum SlideElement {
+	TextBoxEl(TextBox)
+	ShapeEl(Shape)
+	TableEl(SlideTable)
+	ImageEl(SlideImage)
+}
+
+/// A single presentation slide with elements, optional background color, and speaker notes.
+pub struct Slide {
+	pub elements: List[SlideElement] = []
+	pub notes: String = ""
+	pub backgroundHex: String = ""
+}
+
+def Slide {
+	pub fun New() -> Slide {
+		Slide{}
+	}
+
+	pub fun SetNotes(var self, text: String) {
+		self.notes = text
+	}
+
+	pub fun SetBackground(var self, colorHex: String) {
+		self.backgroundHex = colorHex
+	}
+
+	pub fun AddTextBox(var self, tb: TextBox) {
+		self.elements.Push(.TextBoxEl(tb))
+	}
+
+	pub fun AddShape(var self, s: Shape) {
+		self.elements.Push(.ShapeEl(s))
+	}
+
+	pub fun AddTable(var self, tbl: SlideTable) {
+		self.elements.Push(.TableEl(tbl))
+	}
+
+	/// Validates and embeds a PNG image onto this slide.
+	pub fun AddPng(var self, pngBytes: List[U8], rect: Rect, altText: String) -> Unit ! PptxError {
+		_ = try InspectPng(pngBytes)
+		self.elements.Push(.ImageEl(SlideImage{
+			contentType: "image/png"
+			extension: "png"
+			data: pngBytes
+			rect: rect
+			altText: altText
+		}))
+		.Ok(.())
+	}
+
+	/// Encodes an `image.Image` RGBA8 buffer as PNG and embeds it onto this slide.
+	pub fun AddImage(var self, img: image.Image, rect: Rect, altText: String) -> Unit ! PptxError {
+		let pngBytes = try EncodeImagePng(img)
+		self.AddPng(pngBytes, rect, altText)
+	}
+
+	/// Renders a `chart.ChartSpec` as SVG via `chart.RenderSvg` and embeds it onto this slide.
+	pub fun AddChartSvg(var self, spec: chart.ChartSpec, rect: Rect, altText: String) -> Unit ! PptxError {
+		let svgBytes = try RenderChartSvgBytes(spec)
+		self.elements.Push(.ImageEl(SlideImage{
+			contentType: "image/svg+xml"
+			extension: "svg"
+			data: svgBytes
+			rect: rect
+			altText: altText
+		}))
+		.Ok(.())
+	}
+
+	/// Renders a `chart.ChartSpec` as PNG via `chart.RenderPng` and embeds it onto this slide.
+	pub fun AddChartPng(
+		var self,
+		spec: chart.ChartSpec,
+		fontBytes: Slice[U8],
+		rect: Rect,
+		altText: String,
+	) -> Unit ! PptxError {
+		let pngBytes = try RenderChartPngBytes(spec, fontBytes)
+		self.AddPng(pngBytes, rect, altText)
+	}
+
+	/// Extracts all visible text (text boxes, shape labels, table cells) on this slide.
+	pub fun ExtractText(self) -> String {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < self.elements.Len() {
+			match self.elements[i] {
+				.TextBoxEl(tb) => {
+					if sb.Len() > 0 {
+						sb.Append("\n")
+					}
+					sb.Append(tb.PlainText())
+				}
+				.ShapeEl(sh) => {
+					if sh.text.Len() > 0 {
+						if sb.Len() > 0 {
+							sb.Append("\n")
+						}
+						sb.Append(sh.text)
+					}
+				}
+				.TableEl(tbl) => {
+					var ri: I64 = 0
+					for ri < tbl.rows.Len() {
+						if sb.Len() > 0 {
+							sb.Append("\n")
+						}
+						var ci: I64 = 0
+						for ci < tbl.rows[ri].cells.Len() {
+							if ci > 0 {
+								sb.Append("\t")
+							}
+							sb.Append(tbl.rows[ri].cells[ci].text)
+							ci += 1
+						}
+						ri += 1
+					}
+				}
+				.ImageEl(_) => {}
+			}
+			i += 1
+		}
+		sb.Build()
+	}
+
+	/// Returns all embedded images/charts placed on this slide.
+	pub fun Images(self) -> List[SlideImage] {
+		let out: List[SlideImage] = []
+		var i: I64 = 0
+		for i < self.elements.Len() {
+			match self.elements[i] {
+				.ImageEl(img) => out.Push(img)
+				_ => {}
+			}
+			i += 1
+		}
+		out
+	}
+}
+
+/// Complete PresentationML (`.pptx`) deck supporting building and round-trip parsing.
+pub struct Presentation {
+	pub aspect: SlideAspect = .Ratio16x9
+	pub metadata: CoreProperties = CoreProperties{}
+	pub slides: List[Slide] = []
+}
+
+def Presentation {
+	pub fun New(aspect: SlideAspect) -> Presentation {
+		Presentation{ aspect: aspect }
+	}
+
+	pub fun SetMetadata(var self, props: CoreProperties) {
+		self.metadata = props
+	}
+
+	pub fun AddSlide(var self, slide: Slide) {
+		self.slides.Push(slide)
+	}
+
+	/// Extracts text from every slide separated by blank lines.
+	pub fun ExtractAllText(self) -> String {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < self.slides.Len() {
+			if i > 0 {
+				sb.Append("\n\n")
+			}
+			sb.Append(self.slides[i].ExtractText())
+			i += 1
+		}
+		sb.Build()
+	}
+}

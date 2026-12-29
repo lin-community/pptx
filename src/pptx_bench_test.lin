@@ -1,0 +1,47 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchPptxBuildAndParse5Slides(b: ^testing.Bench) {
+	var pres = Presentation.New(.Ratio16x9)
+	pres.SetMetadata(CoreProperties{ title: "Bench Deck"; creator: "Lin" })
+	var i: I64 = 0
+	for i < 5 {
+		var s = Slide.New()
+		s.SetNotes("Speaker notes for slide ${i}")
+		s.AddTextBox(TextBox{
+			rect: Rect{
+				x: 40
+				y: 40
+				w: 800
+				h: 80
+			}
+			paragraphs: [SlideParagraph.Text("Slide ${i}: OOXML PresentationML")]
+		})
+		s.AddShape(Shape{
+			kind: .RoundRect
+			rect: Rect{
+				x: 40
+				y: 150
+				w: 200
+				h: 60
+			}
+			fillHex: "#0EA5E9"
+			text: "Card"
+		})
+		pres.AddSlide(s)
+		i += 1
+	}
+	b.Iter { =>
+		let raw = match pres.ToBytes() {
+			.Ok(v) => v
+			.Err(_) => panic "toBytes failed"
+		}
+		let parsed = match ParsePptx(raw) {
+			.Ok(p) => p
+			.Err(_) => panic "parse failed"
+		}
+		b.Keep(parsed.slides.Len())
+	}
+}

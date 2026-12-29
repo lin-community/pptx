@@ -1,0 +1,15 @@
+[package]
+name = "pptx"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin OOXML .pptx (PresentationML) builder and reader reusing zip, xml, image, chart, and bytes, with 16:9/4:3 slides, masters/layouts, styled text boxes, shapes, tables, embedded images/charts, speaker notes, metadata, and zip-slip/XXE guards."
+description_zh = "纯 Lin 实现的 OOXML .pptx (PresentationML) 读写库，复用 zip、xml、image、chart 与 bytes，支持 16:9/4:3 幻灯片、母版与版式、富文本文本框、形状、表格、嵌入图片/图表、演讲者备注、元数据及 zip-slip/XXE 防护。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/zip" = "^0.1.3"
+"lin-community/xml" = "^0.1.3"
+"lin-community/image" = "^0.2.4"
+"lin-community/chart" = "^0.2.1"
+"lin-community/bytes" = "^0.3.6"

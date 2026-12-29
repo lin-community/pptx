@@ -1,0 +1,186 @@
+@file:When(BuildTarget.IS_TEST)
+
+import chart
+import image
+import std.testing
+import zip
+
+fun MustOk[T](t: ^testing.Test, r: T ! PptxError) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("unexpected pptx error: ${e.ToString()}")
+			panic e.ToString()
+		}
+	}
+}
+
+fun MakeSamplePng(t: ^testing.Test) -> List[U8] {
+	let pixels = List[U8].WithCapacity(4 * 4 * 4)
+	var i: I64 = 0
+	for i < 16 {
+		pixels.Push(16u8)
+		pixels.Push(185u8)
+		pixels.Push(129u8)
+		pixels.Push(255u8)
+		i += 1
+	}
+	match image.EncodePng(image.Image{ width: 4; height: 4; pixels: pixels }) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("png encode failed: ${e}")
+			panic e
+		}
+	}
+}
+
+@Test
+fun TestPptx16x9FullRoundTrip(t: ^testing.Test) {
+	var pres = Presentation.New(.Ratio16x9)
+	pres.SetMetadata(CoreProperties{ title: "Lin Keynote 2026"; creator: "Lin Team" })
+	var s1 = Slide.New()
+	s1.SetBackground("#0F172A")
+	s1.SetNotes("Welcome everyone & introduce the roadmap.")
+	s1.AddTextBox(TextBox{
+		name: "Title"
+		rect: Rect{
+			x: 64
+			y: 48
+			w: 960
+			h: 80
+		}
+		paragraphs: [
+			SlideParagraph{
+				align: "ctr"
+				runs: [
+					TextRun.Styled("Lin Office Suite", RunStyle{
+						bold: true
+						italic: true
+						colorHex: "#0EA5E9"
+						fontSizePt: 36
+					}),
+				]
+			},
+		]
+	})
+	s1.AddShape(Shape{
+		name: "Badge"
+		kind: .RoundRect
+		rect: Rect{
+			x: 64
+			y: 160
+			w: 240
+			h: 64
+		}
+		fillHex: "#10B981"
+		text: "Pure Lin"
+	})
+	s1.AddTable(SlideTable{
+		name: "Metrics"
+		rect: Rect{
+			x: 64
+			y: 260
+			w: 600
+			h: 160
+		}
+		rows: [
+			SlideTableRow{
+				cells: [
+					SlideTableCell{ text: "Metric"; bold: true },
+					SlideTableCell{ text: "Score"; bold: true },
+				]
+			},
+			SlideTableRow{
+				cells: [SlideTableCell{ text: "Latency" }, SlideTableCell{ text: "< 1ms" }]
+			},
+		]
+	})
+	MustOk(t, s1.AddPng(
+		MakeSamplePng(t),
+		Rect{
+			x: 720
+			y: 260
+			w: 120
+			h: 120
+		},
+		"Logo",
+	))
+	pres.AddSlide(s1)
+	var s2 = Slide.New()
+	s2.SetNotes("Explain Q1-Q3 growth.")
+	MustOk(t, s2.AddChartSvg(
+		chart.ChartSpec{
+			kind: .Line
+			title: "Growth"
+			labels: ["Q1", "Q2", "Q3"]
+			series: [chart.Series{ name: "Users"; values: [100.0, 240.0, 480.0] }]
+			width: 640
+			height: 360
+		},
+		Rect{
+			x: 100
+			y: 100
+			w: 640
+			h: 360
+		},
+		"Growth Chart",
+	))
+	pres.AddSlide(s2)
+	let raw = MustOk(t, pres.ToBytes())
+	let parsed = MustOk(t, ParsePptx(raw))
+	t.Equal(parsed.aspect.TypeAttr(), "screen16x9")
+	t.Equal(parsed.metadata.title, "Lin Keynote 2026")
+	t.Equal(parsed.slides.Len(), 2)
+	let ps1 = parsed.slides[0]
+	t.Equal(ps1.backgroundHex, "0F172A")
+	t.Equal(ps1.notes, "Welcome everyone & introduce the roadmap.")
+	t.Assert(ps1.ExtractText().Contains("Lin Office Suite"))
+	t.Assert(ps1.ExtractText().Contains("Pure Lin"))
+	t.Assert(ps1.ExtractText().Contains("Latency"))
+	t.Equal(ps1.Images().Len(), 1)
+	t.Equal(ps1.Images()[0].extension, "png")
+	let ps2 = parsed.slides[1]
+	t.Equal(ps2.notes, "Explain Q1-Q3 growth.")
+	t.Equal(ps2.Images().Len(), 1)
+	t.Equal(ps2.Images()[0].extension, "svg")
+	// Also verify 4:3 aspect round-trip
+	var deck43 = Presentation.New(.Ratio4x3)
+	deck43.AddSlide(Slide.New())
+	let p43 = MustOk(t, ParsePptx(MustOk(t, deck43.ToBytes())))
+	t.Equal(p43.aspect.TypeAttr(), "screen4x3")
+}
+
+@Test
+fun TestPptxSecurityGuards(t: ^testing.Test) {
+	// 1. Path traversal escape rejected
+	match ResolveRelTarget("ppt/slides", "../../../etc/passwd") {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("expected PathTraversal rejection")
+	}
+	match ValidatePartPath("../evil.xml") {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("expected PathTraversal rejection")
+	}
+	// 2. XXE / DTD entity expansion rejected by xml.ParseWith
+	var zw = zip.Writer.New()
+	let evilXml = #"<?xml version="1.0"?><!DOCTYPE p [<!ENTITY xxe "bad">]><p:presentation/>"#
+	_ = zw.AddDeflate("ppt/presentation.xml", zip.StringToBytes(evilXml))
+	let evilBytes = match zw.Finish() {
+		.Ok(b) => b
+		.Err(_) => panic "zip finish failed"
+	}
+	match ParsePptx(evilBytes) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.XmlError)
+		.Ok(_) => t.Fail("expected XXE/DTD rejection")
+	}
+	// 3. Depth cap rejected
+	var pres = Presentation.New(.Ratio16x9)
+	pres.AddSlide(Slide.New())
+	let validBytes = MustOk(t, pres.ToBytes())
+	var shallow = PptxLimits.Default()
+	shallow.maxXmlDepth = 1
+	match ParsePptxWithLimits(validBytes, shallow) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded for maxXmlDepth")
+	}
+}

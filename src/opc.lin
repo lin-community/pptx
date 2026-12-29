@@ -1,0 +1,384 @@
+//! Shared OPC package conventions, resource limits, security guards, and PNG/chart helpers.
+
+import bytes
+import chart
+import image
+import xml
+import zip
+
+/// Resource and anti-bomb limits enforced when reading `.pptx` archives and XML parts.
+pub struct PptxLimits {
+	pub maxEntries: I64 = 2048
+	pub maxEntryBytes: I64 = 16777216
+	pub maxTotalBytes: I64 = 67108864
+	pub maxCompressionRatio: I64 = 100
+	pub maxXmlDepth: I64 = 64
+	pub maxXmlAttributes: I64 = 128
+	pub maxXmlBytes: I64 = 16777216
+}
+
+def PptxLimits {
+	pub fun Default() -> PptxLimits {
+		PptxLimits{}
+	}
+
+	pub fun ToZipLimits(self) -> zip.SecurityLimits {
+		zip.SecurityLimits{
+			maxEntries: self.maxEntries
+			maxEntryBytes: self.maxEntryBytes
+			maxTotalBytes: self.maxTotalBytes
+			maxCompressionRatio: self.maxCompressionRatio
+			minRatioCheckBytes: 1024
+			allowSymlinks: false
+		}
+	}
+
+	pub fun ToXmlLimits(self) -> xml.XmlLimits {
+		xml.XmlLimits.New(self.maxXmlDepth, self.maxXmlAttributes, self.maxXmlBytes)
+	}
+}
+
+/// Dublin Core metadata stored in `docProps/core.xml`.
+pub struct CoreProperties {
+	pub title: String = ""
+	pub creator: String = ""
+	pub subject: String = ""
+	pub description: String = ""
+	pub keywords: String = ""
+}
+
+/// Relationship entry parsed from an OPC `.rels` part.
+pub struct OpcRel {
+	pub id: String
+	pub relType: String
+	pub target: String
+	pub external: Bool = false
+}
+
+/// Rejects path traversal (`..`), absolute paths, backslashes, and invalid ZIP entry names.
+pub fun ValidatePartPath(path: String) -> String ! PptxError {
+	if path.Len() == 0 {
+		return .Err(PptxError.New(.PathTraversal, "empty part path"))
+	}
+	if path.ByteAt(0) == b'/' || path.ByteAt(0) == b'\\' {
+		return .Err(PptxError.New(.PathTraversal, "absolute part path rejected: ${path}"))
+	}
+	match zip.ValidateEntryName(path) {
+		.Ok(clean) => .Ok(clean)
+		.Err(e) => .Err(PptxError.New(.PathTraversal, e.ToString()))
+	}
+}
+
+/// Resolves a relative OPC target inside `baseDir` (e.g. `"ppt/slides"` + `"../media/image1.png"` -> `"ppt/media/image1.png"`).
+/// Blocks any path escaping above the archive root.
+pub fun ResolveRelTarget(baseDir: String, target: String) -> String ! PptxError {
+	if target.Len() == 0 {
+		return .Err(PptxError.New(.PathTraversal, "empty relationship target"))
+	}
+	if target.ByteAt(0) == b'/' {
+		return ValidatePartPath(target.Slice(1, target.Len()))
+	}
+	let segs: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= baseDir.Len() {
+		if i == baseDir.Len() || baseDir.ByteAt(i) == b'/' {
+			if i > start {
+				segs.Push(baseDir.Slice(start, i))
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	start = 0
+	i = 0
+	for i <= target.Len() {
+		if i == target.Len() || target.ByteAt(i) == b'/' {
+			if i > start {
+				let seg = target.Slice(start, i)
+				if seg == ".." {
+					if segs.Len() == 0 {
+						return .Err(PptxError.New(.PathTraversal, "relationship escapes package root: ${target}"))
+					}
+					_ = segs.Pop()
+				} else if seg != "." {
+					segs.Push(seg)
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	let sb = StringBuilder.New()
+	var k: I64 = 0
+	for k < segs.Len() {
+		if k > 0 {
+			sb.Append("/")
+		}
+		sb.Append(segs[k])
+		k += 1
+	}
+	ValidatePartPath(sb.Build())
+}
+
+/// Reads raw bytes of an archive part enforcing path validation and `limits`.
+pub fun SafeReadBytes(archive: zip.Archive, name: String, limits: PptxLimits) -> List[U8] ! PptxError {
+	let clean = try ValidatePartPath(name)
+	let entry = match archive.Find(clean) {
+		.Some(e) => e
+		.None => return .Err(PptxError.New(.MissingPart, "missing part: ${clean}"))
+	}
+	match archive.ReadEntrySecure(entry, limits.ToZipLimits()) {
+		.Ok(data) => .Ok(data)
+		.Err(e) => {
+			let kind: PptxErrorKind = match e.kind {
+				.UnsafePath => .PathTraversal
+				.ZipBomb => .LimitExceeded
+				_ => .ZipError
+			}
+			.Err(PptxError.New(kind, e.ToString()))
+		}
+	}
+}
+
+/// Reads and strictly parses an XML part using `xml.ParseWith` (DTD/ENTITY expansion disabled).
+pub fun SafeReadXml(archive: zip.Archive, name: String, limits: PptxLimits) -> xml.XmlDoc ! PptxError {
+	let raw = try SafeReadBytes(archive, name, limits)
+	let text = bytes.ToStringBytes(raw)
+	match xml.ParseWith(text, limits.ToXmlLimits()) {
+		.Ok(doc) => .Ok(doc)
+		.Err(e) => {
+			let kind: PptxErrorKind = match e.kind {
+				.LimitExceeded => .LimitExceeded
+				_ => .XmlError
+			}
+			.Err(PptxError.New(kind, "${name}: ${e.ToString()}"))
+		}
+	}
+}
+
+/// Writes UTF-8 XML text into a `zip.Writer` using Deflate compression.
+pub fun AddXmlPart(var w: zip.Writer, name: String, xmlText: String) -> Unit ! PptxError {
+	let clean = try ValidatePartPath(name)
+	match w.AddDeflate(clean, bytes.FromStringBytes(xmlText)) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(PptxError.New(.ZipError, e.ToString()))
+	}
+}
+
+/// Writes binary media bytes into a `zip.Writer`.
+pub fun AddMediaPart(var w: zip.Writer, name: String, data: List[U8], compress: Bool) -> Unit ! PptxError {
+	let clean = try ValidatePartPath(name)
+	let res = if compress {
+		w.AddDeflate(clean, data)
+	} else {
+		w.AddStore(clean, data)
+	}
+	match res {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(PptxError.New(.ZipError, e.ToString()))
+	}
+}
+
+/// Validated PNG dimensions returned by `InspectPng`.
+pub struct PngInfo {
+	pub width: I64
+	pub height: I64
+}
+
+/// Validates PNG signature & decodes image dimensions using `bytes` and `image.DecodePng`.
+pub fun InspectPng(pngBytes: List[U8]) -> PngInfo ! PptxError {
+	let sig: List[U8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+	if !bytes.HasPrefixBytes(pngBytes, sig) || pngBytes.Len() < 24 {
+		return .Err(PptxError.New(.ImageError, "invalid PNG signature or truncated header"))
+	}
+	let decoded = match image.DecodePng(pngBytes) {
+		.Ok(img) => img
+		.Err(e) => return .Err(PptxError.New(.ImageError, e))
+	}
+	let ihdrW = match bytes.ReadU32BeSlice(pngBytes.AsSlice(), 16) {
+		.Ok(v) => v as I64
+		.Err(_) => decoded.width
+	}
+	let ihdrH = match bytes.ReadU32BeSlice(pngBytes.AsSlice(), 20) {
+		.Ok(v) => v as I64
+		.Err(_) => decoded.height
+	}
+	if ihdrW <= 0 || ihdrH <= 0 || ihdrW != decoded.width || ihdrH != decoded.height {
+		return .Err(PptxError.New(.ImageError, "PNG IHDR dimension mismatch"))
+	}
+	.Ok(PngInfo{ width: decoded.width; height: decoded.height })
+}
+
+/// Encodes an `image.Image` RGBA8 buffer to PNG bytes reusing `image.EncodePng`.
+pub fun EncodeImagePng(img: image.Image) -> List[U8] ! PptxError {
+	match image.EncodePng(img) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(PptxError.New(.ImageError, e))
+	}
+}
+
+/// Renders a `chart.ChartSpec` as SVG bytes reusing `chart.RenderSvg`.
+pub fun RenderChartSvgBytes(spec: chart.ChartSpec) -> List[U8] ! PptxError {
+	let svg = match chart.RenderSvg(spec) {
+		.Ok(s) => s
+		.Err(e) => return .Err(PptxError.New(.ChartError, e.ToString()))
+	}
+	.Ok(bytes.FromStringBytes(svg))
+}
+
+/// Renders a `chart.ChartSpec` as PNG bytes reusing `chart.RenderPng`.
+pub fun RenderChartPngBytes(spec: chart.ChartSpec, fontBytes: Slice[U8]) -> List[U8] ! PptxError {
+	match chart.RenderPng(spec, fontBytes) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(PptxError.New(.ChartError, e.ToString()))
+	}
+}
+
+/// Starts a fresh `xml.XmlWriter` with an XML declaration.
+pub fun NewXmlWriter() -> xml.XmlWriter ! PptxError {
+	var xw = xml.XmlWriter.New()
+	match xw.WriteDeclaration("1.0", "UTF-8", "yes") {
+		.Ok(_) => .Ok(xw)
+		.Err(e) => .Err(PptxError.New(.XmlError, e.ToString()))
+	}
+}
+
+/// Maps `xml.XmlError` to `PptxError`.
+pub fun XwOk(res: Unit ! xml.XmlError) -> Unit ! PptxError {
+	match res {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(PptxError.New(.XmlError, e.ToString()))
+	}
+}
+
+/// Finishes an `xml.XmlWriter` and returns the serialized XML string.
+pub fun XwFinish(xw: xml.XmlWriter) -> String ! PptxError {
+	match xw.Finish() {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(PptxError.New(.XmlError, e.ToString()))
+	}
+}
+
+/// Builds `_rels/.rels` pointing to `ppt/presentation.xml` and `docProps/core.xml`.
+pub fun BuildRootRelsXml() -> String ! PptxError {
+	var xw = try NewXmlWriter()
+	try XwOk(xw.StartElement(
+		"Relationships",
+		[xml.Attr("xmlns", "http://schemas.openxmlformats.org/package/2006/relationships")],
+	))
+	try XwOk(xw.EmptyElement("Relationship", [
+		xml.Attr("Id", "rId1"),
+		xml.Attr("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"),
+		xml.Attr("Target", "ppt/presentation.xml"),
+	]))
+	try XwOk(xw.EmptyElement("Relationship", [
+		xml.Attr("Id", "rId2"),
+		xml.Attr("Type", "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"),
+		xml.Attr("Target", "docProps/core.xml"),
+	]))
+	try XwOk(xw.EndElementNamed("Relationships"))
+	XwFinish(xw)
+}
+
+/// Builds `docProps/core.xml` with strict XML escaping via `xml.XmlWriter`.
+pub fun BuildCorePropsXml(props: CoreProperties) -> String ! PptxError {
+	var xw = try NewXmlWriter()
+	try XwOk(xw.StartElement("cp:coreProperties", [
+		xml.Attr("xmlns:cp", "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"),
+		xml.Attr("xmlns:dc", "http://purl.org/dc/elements/1.1/"),
+		xml.Attr("xmlns:dcterms", "http://purl.org/dc/terms/"),
+	]))
+	if props.title.Len() > 0 {
+		try XwOk(xw.StartElementNoAttrs("dc:title"))
+		try XwOk(xw.WriteText(props.title))
+		try XwOk(xw.EndElementNamed("dc:title"))
+	}
+	if props.subject.Len() > 0 {
+		try XwOk(xw.StartElementNoAttrs("dc:subject"))
+		try XwOk(xw.WriteText(props.subject))
+		try XwOk(xw.EndElementNamed("dc:subject"))
+	}
+	if props.creator.Len() > 0 {
+		try XwOk(xw.StartElementNoAttrs("dc:creator"))
+		try XwOk(xw.WriteText(props.creator))
+		try XwOk(xw.EndElementNamed("dc:creator"))
+	}
+	if props.keywords.Len() > 0 {
+		try XwOk(xw.StartElementNoAttrs("cp:keywords"))
+		try XwOk(xw.WriteText(props.keywords))
+		try XwOk(xw.EndElementNamed("cp:keywords"))
+	}
+	if props.description.Len() > 0 {
+		try XwOk(xw.StartElementNoAttrs("dc:description"))
+		try XwOk(xw.WriteText(props.description))
+		try XwOk(xw.EndElementNamed("dc:description"))
+	}
+	try XwOk(xw.EndElementNamed("cp:coreProperties"))
+	XwFinish(xw)
+}
+
+/// Parses `docProps/core.xml` into `CoreProperties`.
+pub fun ParseCoreProps(doc: xml.XmlDoc) -> CoreProperties {
+	let root = doc.RootIndex()
+	var props = CoreProperties{}
+	if let .Some(n) = doc.FindChild(root, "dc:title") {
+		props.title = doc.TextContent(n)
+	}
+	if let .Some(n) = doc.FindChild(root, "dc:subject") {
+		props.subject = doc.TextContent(n)
+	}
+	if let .Some(n) = doc.FindChild(root, "dc:creator") {
+		props.creator = doc.TextContent(n)
+	}
+	if let .Some(n) = doc.FindChild(root, "cp:keywords") {
+		props.keywords = doc.TextContent(n)
+	}
+	if let .Some(n) = doc.FindChild(root, "dc:description") {
+		props.description = doc.TextContent(n)
+	}
+	props
+}
+
+/// Parses an OPC `.rels` XML document into a list of `OpcRel` entries.
+pub fun ParseRelsDoc(doc: xml.XmlDoc) -> List[OpcRel] {
+	let root = doc.RootIndex()
+	let relNodes = doc.FindChildren(root, "Relationship")
+	let out = List[OpcRel].WithCapacity(relNodes.Len())
+	var i: I64 = 0
+	for i < relNodes.Len() {
+		let idx = relNodes[i]
+		let id = doc.GetAttributeOr(idx, "Id", "")
+		let relType = doc.GetAttributeOr(idx, "Type", "")
+		let target = doc.GetAttributeOr(idx, "Target", "")
+		let mode = doc.GetAttributeOr(idx, "TargetMode", "")
+		if id.Len() > 0 && target.Len() > 0 {
+			out.Push(OpcRel{
+				id: id
+				relType: relType
+				target: target
+				external: mode == "External"
+			})
+		}
+		i += 1
+	}
+	out
+}
+
+/// Converts pixels (96 DPI) to OOXML English Metric Units (`1 px = 9525 EMU`).
+pub fun PxToEmu(px: I64) -> I64 {
+	if px <= 0 { 0 } else { px * 9525 }
+}
+
+/// Converts EMU back to pixels (`9525 EMU = 1 px`).
+pub fun EmuToPx(emu: I64) -> I64 {
+	if emu <= 0 { 0 } else { emu / 9525 }
+}
+
+/// Strips a leading `#` from hex colors (OOXML expects `"RRGGBB"`).
+pub fun CleanHexColor(hex: String) -> String {
+	if hex.Len() == 7 && hex.ByteAt(0) == b'#' {
+		return hex.Slice(1, 7)
+	}
+	hex
+}

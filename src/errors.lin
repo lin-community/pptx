@@ -1,0 +1,59 @@
+//! Structured error types for `pptx`.
+
+/// Classification of OOXML `.pptx` build, parse, and security validation failures.
+pub enum PptxErrorKind {
+	InvalidPackage
+	MissingPart
+	ZipError
+	XmlError
+	ImageError
+	ChartError
+	PathTraversal
+	LimitExceeded
+}
+
+def PptxErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidPackage => "invalid pptx package"
+			.MissingPart => "missing OOXML part"
+			.ZipError => "zip error"
+			.XmlError => "xml error"
+			.ImageError => "image error"
+			.ChartError => "chart error"
+			.PathTraversal => "path traversal rejected"
+			.LimitExceeded => "limit exceeded"
+		}
+	}
+}
+
+def PptxErrorKind: Eq {
+	pub fun Eq(self, other: PptxErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+}
+
+/// Structured error returned by `pptx` APIs.
+pub struct PptxError {
+	pub kind: PptxErrorKind
+	pub message: String
+}
+
+def PptxError {
+	pub fun New(kind: PptxErrorKind, message: String) -> PptxError {
+		PptxError{ kind: kind; message: message }
+	}
+
+	pub fun Kind(self) -> PptxErrorKind {
+		self.kind
+	}
+}
+
+def PptxError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() > 0 {
+			return "pptx: ${self.kind.ToString()}: ${self.message}"
+		}
+		"pptx: ${self.kind.ToString()}"
+	}
+}
