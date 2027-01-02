@@ -57,3 +57,8 @@ def PptxError: ToString {
 		"pptx: ${self.kind.ToString()}"
 	}
 }
+
+@Cold
+fun PptxErr(kind: PptxErrorKind, message: String) -> PptxError {
+	PptxError{ kind: kind; message: message }
+}

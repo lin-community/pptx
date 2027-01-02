@@ -1,0 +1,236 @@
+//! Zero-DOM streaming `xml.XmlSliceReader` primitives for OPC manifests, metadata, and relationships.
+
+import xml
+
+@Inline
+@NoGC
+fun SliceEq(a: Slice[U8], lit: String) -> Bool {
+	a == lit.Bytes()
+}
+
+@NoGC
+fun ParseSliceIntOr(bs: Slice[U8], fallback: I64) -> I64 {
+	let n = bs.Len()
+	if n == 0 {
+		return fallback
+	}
+	var neg = false
+	var i: I64 = 0
+	if bs[0] == b'-' {
+		neg = true
+		i = 1
+	}
+	if i >= n {
+		return fallback
+	}
+	var val: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b < b'0' || b > b'9' {
+			return fallback
+		}
+		val = val * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if neg { -val } else { val }
+}
+
+@Inline
+fun NextXmlTok(var rd: xml.XmlSliceReader, partName: String) -> xml.XmlSliceToken ! PptxError {
+	match rd.Next() {
+		.Ok(t) => .Ok(t)
+		.Err(e) => .Err(MapXmlError(partName, e))
+	}
+}
+
+/// Consumes all remaining tokens inside an element at `ownDepth` without allocating.
+fun SkipElementStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> Unit ! PptxError {
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+	}
+	.Ok(.())
+}
+
+/// Reads a single named string attribute from the current start tag at `ownDepth` and consumes the element.
+fun ReadSingleAttrElemStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	attrName: String,
+	fallback: String,
+) -> String ! PptxError {
+	var out = fallback
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .Attribute && rd.Depth() == ownDepth && SliceEq(tok.name, attrName) {
+			out = String.FromBytes(tok.value)
+		}
+	}
+	.Ok(out)
+}
+
+/// Reads a single named integer attribute from the current start tag at `ownDepth` without allocating.
+fun ReadSingleAttrIntStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	attrName: String,
+	fallback: I64,
+) -> I64 ! PptxError {
+	var out = fallback
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .Attribute && rd.Depth() == ownDepth && SliceEq(tok.name, attrName) {
+			out = ParseSliceIntOr(tok.value, fallback)
+		}
+	}
+	.Ok(out)
+}
+
+/// Strictly validates an XML byte slice via streaming `XmlSliceReader` with zero DOM allocations.
+fun ValidateXmlSlice(raw: Slice[U8], name: String, xmlLimits: xml.XmlLimits) -> Unit ! PptxError {
+	var rd = xml.XmlSliceReader.NewWith(raw, xmlLimits)
+	for true {
+		let tok = try NextXmlTok(var rd, name)
+		if tok.kind == .Eof {
+			return .Ok(.())
+		}
+	}
+	.Ok(.())
+}
+
+fun ReadElementTextStream(var rd: xml.XmlSliceReader, name: String, ownDepth: I64) -> String ! PptxError {
+	var single = ""
+	var pieces: I64 = 0
+	var multi: ?StringBuilder = .None
+	for true {
+		let tok = try NextXmlTok(var rd, name)
+		if tok.kind == .Eof {
+			break
+		}
+		if tok.kind == .EndElement && rd.Depth() < ownDepth {
+			break
+		}
+		if (tok.kind == .Text || tok.kind == .Cdata) && tok.value.Len() > 0 {
+			let chunk = String.FromBytes(tok.value)
+			if pieces == 0 {
+				single = chunk
+				pieces = 1
+			} else if pieces == 1 {
+				let sb = StringBuilder.WithCapacity(single.Len() + chunk.Len())
+				sb.Append(single)
+				sb.Append(chunk)
+				multi = .Some(sb)
+				pieces = 2
+			} else if let .Some(sb) = multi {
+				sb.Append(chunk)
+			}
+		}
+	}
+	if pieces == 0 {
+		.Ok("")
+	} else if pieces == 1 {
+		.Ok(single)
+	} else {
+		match multi {
+			.Some(sb) => .Ok(sb.Build())
+			.None => .Ok("")
+		}
+	}
+}
+
+/// Streams `docProps/core.xml` into `CoreProperties` with zero DOM allocations.
+fun ParseCorePropsSlice(raw: Slice[U8], name: String, xmlLimits: xml.XmlLimits) -> CoreProperties ! PptxError {
+	var rd = xml.XmlSliceReader.NewWith(raw, xmlLimits)
+	var props = CoreProperties{}
+	for true {
+		let tok = try NextXmlTok(var rd, name)
+		if tok.kind == .Eof {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == 2 {
+			if SliceEq(tok.name, "dc:title") {
+				props.title = try ReadElementTextStream(var rd, name, 2)
+			} else if SliceEq(tok.name, "dc:subject") {
+				props.subject = try ReadElementTextStream(var rd, name, 2)
+			} else if SliceEq(tok.name, "dc:creator") {
+				props.creator = try ReadElementTextStream(var rd, name, 2)
+			} else if SliceEq(tok.name, "cp:keywords") {
+				props.keywords = try ReadElementTextStream(var rd, name, 2)
+			} else if SliceEq(tok.name, "dc:description") {
+				props.description = try ReadElementTextStream(var rd, name, 2)
+			}
+		}
+	}
+	.Ok(props)
+}
+
+fun ReadSingleRelStream(var rd: xml.XmlSliceReader, name: String) -> ?OpcRel ! PptxError {
+	var id = ""
+	var relType = ""
+	var target = ""
+	var external = false
+	for true {
+		let tok = try NextXmlTok(var rd, name)
+		if tok.kind == .Attribute {
+			if SliceEq(tok.name, "Id") {
+				id = String.FromBytes(tok.value)
+			} else if SliceEq(tok.name, "Type") {
+				relType = String.FromBytes(tok.value)
+			} else if SliceEq(tok.name, "Target") {
+				target = String.FromBytes(tok.value)
+			} else if SliceEq(tok.name, "TargetMode") {
+				external = SliceEq(tok.value, "External")
+			}
+		} else if tok.kind == .StartElementEnd || tok.kind == .Eof {
+			break
+		}
+	}
+	if id.Len() > 0 && target.Len() > 0 {
+		return .Ok(.Some(OpcRel{
+			id: id
+			relType: relType
+			target: target
+			external: external
+		}))
+	}
+	.Ok(.None)
+}
+
+/// Streams an OPC `.rels` part into `List[OpcRel]` with zero DOM allocations.
+fun ParseRelsSlice(raw: Slice[U8], name: String, xmlLimits: xml.XmlLimits) -> List[OpcRel] ! PptxError {
+	var rd = xml.XmlSliceReader.NewWith(raw, xmlLimits)
+	let out = List[OpcRel].WithCapacity(4)
+	for true {
+		let tok = try NextXmlTok(var rd, name)
+		if tok.kind == .Eof {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == 2 && SliceEq(tok.name, "Relationship") {
+			if let .Some(rel) = try ReadSingleRelStream(var rd, name) {
+				out.Push(rel)
+			}
+		}
+	}
+	.Ok(out)
+}
+
+fun FindRel(relsSl: Slice[OpcRel], id: String) -> ?OpcRel {
+	var i: I64 = 0
+	for i < relsSl.Len() {
+		if relsSl[i].id == id {
+			return .Some(relsSl[i])
+		}
+		i += 1
+	}
+	.None
+}

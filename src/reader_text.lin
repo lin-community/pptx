@@ -1,0 +1,348 @@
+//! Zero-DOM streaming `XmlSliceReader` parsers for DrawingML transforms, fills, text runs, and paragraphs.
+
+import xml
+
+fun ReadOffAttrsStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	var rect: Rect,
+) -> Unit ! PptxError {
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .Attribute && rd.Depth() == ownDepth {
+			if SliceEq(tok.name, "x") {
+				rect.x = EmuToPx(ParseSliceIntOr(tok.value, 0))
+			} else if SliceEq(tok.name, "y") {
+				rect.y = EmuToPx(ParseSliceIntOr(tok.value, 0))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun ReadExtAttrsStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	var rect: Rect,
+) -> Unit ! PptxError {
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .Attribute && rd.Depth() == ownDepth {
+			if SliceEq(tok.name, "cx") {
+				rect.w = EmuToPx(ParseSliceIntOr(tok.value, 0))
+			} else if SliceEq(tok.name, "cy") {
+				rect.h = EmuToPx(ParseSliceIntOr(tok.value, 0))
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Parses `<a:xfrm>` or `<p:xfrm>` starting immediately after its `.StartElement` token.
+fun ParseXfrmStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> Rect ! PptxError {
+	var rect = Rect{
+		x: 0
+		y: 0
+		w: 0
+		h: 0
+	}
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "a:off") {
+				try ReadOffAttrsStream(var rd, partName, childDepth, var rect)
+			} else if SliceEq(tok.name, "a:ext") {
+				try ReadExtAttrsStream(var rd, partName, childDepth, var rect)
+			}
+		}
+	}
+	.Ok(rect)
+}
+
+/// Parses `<a:solidFill>` looking for `<a:srgbClr val="..."/>`.
+fun ParseSolidFillDirectStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> String ! PptxError {
+	var color = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:srgbClr") {
+			color = try ReadSingleAttrElemStream(var rd, partName, childDepth, "val", "")
+		}
+	}
+	.Ok(color)
+}
+
+/// Parses a parent element (such as `<a:ln>`, `<p:bgPr>`, `<a:tcPr>`) looking for `<a:solidFill>/<a:srgbClr val="..."/>`.
+fun ParseSolidFillParentStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> String ! PptxError {
+	var color = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:solidFill") {
+			color = try ParseSolidFillDirectStream(var rd, partName, childDepth)
+		}
+	}
+	.Ok(color)
+}
+
+fun ApplyRunPropAttr(var style: RunStyle, name: Slice[U8], val: Slice[U8]) {
+	if SliceEq(name, "b") {
+		style.bold = SliceEq(val, "1")
+	} else if SliceEq(name, "i") {
+		style.italic = SliceEq(val, "1")
+	} else if SliceEq(name, "u") {
+		style.underline = SliceEq(val, "sng")
+	} else if SliceEq(name, "sz") {
+		let szHundred = ParseSliceIntOr(val, 0)
+		if szHundred > 0 {
+			style.fontSizePt = szHundred / 100
+		}
+	}
+}
+
+fun ParseRunPropsStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> RunStyle ! PptxError {
+	var style = RunStyle{}
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .Attribute && rd.Depth() == ownDepth {
+			ApplyRunPropAttr(var style, tok.name, tok.value)
+		} else if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "a:solidFill") {
+				style.colorHex = try ParseSolidFillDirectStream(var rd, partName, childDepth)
+			} else if SliceEq(tok.name, "a:latin") {
+				style.fontFamily = try ReadSingleAttrElemStream(var rd, partName, childDepth, "typeface", "")
+			}
+		}
+	}
+	.Ok(style)
+}
+
+fun ParseTextRunStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> ?TextRun ! PptxError {
+	var style = RunStyle{}
+	var hasText = false
+	var text = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "a:t") && !hasText {
+				text = try ReadElementTextStream(var rd, partName, childDepth)
+				hasText = true
+			} else if SliceEq(tok.name, "a:rPr") {
+				style = try ParseRunPropsStream(var rd, partName, childDepth)
+			}
+		}
+	}
+	if hasText {
+		return .Ok(.Some(TextRun{ text: text; style: style }))
+	}
+	.Ok(.None)
+}
+
+fun ParsePPrStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> struct(String, Bool) ! PptxError {
+	var align = "l"
+	var bullet = false
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .Attribute && rd.Depth() == ownDepth && SliceEq(tok.name, "algn") {
+			align = String.FromBytes(tok.value)
+		} else if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "a:buChar") || SliceEq(tok.name, "a:buAutoNum") {
+				bullet = true
+			}
+		}
+	}
+	.Ok(.(align, bullet))
+}
+
+fun ParseParagraphStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> SlideParagraph ! PptxError {
+	var align = "l"
+	var bullet = false
+	let runs = List[TextRun].WithCapacity(2)
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind != .StartElement || rd.Depth() != childDepth {
+			continue
+		}
+		if SliceEq(tok.name, "a:r") {
+			if let .Some(run) = try ParseTextRunStream(var rd, partName, childDepth) {
+				runs.Push(run)
+			}
+		} else if SliceEq(tok.name, "a:pPr") {
+			let ppr = try ParsePPrStream(var rd, partName, childDepth)
+			align = ppr.0
+			bullet = ppr.1
+		}
+	}
+	.Ok(SlideParagraph{ runs: runs; align: align; bullet: bullet })
+}
+
+fun ParseTxBodyParagraphsStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+) -> List[SlideParagraph] ! PptxError {
+	let out = List[SlideParagraph].WithCapacity(2)
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:p") {
+			out.Push(try ParseParagraphStream(var rd, partName, childDepth))
+		}
+	}
+	.Ok(out)
+}
+
+fun ReadRunPlainTextStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> String ! PptxError {
+	var text = ""
+	var found = false
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:t") && !found {
+			text = try ReadElementTextStream(var rd, partName, childDepth)
+			found = true
+		}
+	}
+	.Ok(text)
+}
+
+fun AppendPlainPiece(var single: String, var pieces: I64, var multi: ?StringBuilder, piece: String) {
+	if piece.Len() == 0 {
+		return
+	}
+	if pieces == 0 {
+		single = piece
+		pieces = 1
+	} else if pieces == 1 {
+		let sb = StringBuilder.WithCapacity(single.Len() + piece.Len() + 16)
+		sb.Append(single)
+		sb.Append(piece)
+		multi = .Some(sb)
+		pieces = 2
+	} else if let .Some(sb) = multi {
+		sb.Append(piece)
+	}
+}
+
+fun AppendPlainNewline(var single: String, var pieces: I64, var multi: ?StringBuilder) {
+	if pieces == 1 {
+		let sb = StringBuilder.WithCapacity(single.Len() + 32)
+		sb.Append(single)
+		sb.AppendByte(b'\n')
+		multi = .Some(sb)
+		pieces = 2
+	} else if pieces > 1 {
+		if let .Some(sb) = multi {
+			sb.AppendByte(b'\n')
+		}
+	} else {
+		let sb = StringBuilder.WithCapacity(32)
+		sb.AppendByte(b'\n')
+		multi = .Some(sb)
+		pieces = 2
+	}
+}
+
+fun ParseParagraphPlainInto(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	var single: String,
+	var pieces: I64,
+	var multi: ?StringBuilder,
+) -> Unit ! PptxError {
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:r") {
+			let txt = try ReadRunPlainTextStream(var rd, partName, childDepth)
+			AppendPlainPiece(var single, var pieces, var multi, txt)
+		}
+	}
+	.Ok(.())
+}
+
+/// Extracts plain text directly from `<p:txBody>` without allocating `SlideParagraph` / `TextRun` lists.
+fun ParseTxBodyPlainStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	firstParaOnly: Bool,
+) -> String ! PptxError {
+	var single = ""
+	var pieces: I64 = 0
+	var multi: ?StringBuilder = .None
+	var pCount: I64 = 0
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind != .StartElement || rd.Depth() != childDepth || !SliceEq(tok.name, "a:p") {
+			continue
+		}
+		if pCount > 0 && firstParaOnly {
+			try SkipElementStream(var rd, partName, childDepth)
+			continue
+		}
+		if pCount > 0 {
+			AppendPlainNewline(var single, var pieces, var multi)
+		}
+		pCount += 1
+		try ParseParagraphPlainInto(var rd, partName, childDepth, var single, var pieces, var multi)
+	}
+	if pieces == 0 {
+		return .Ok("")
+	}
+	if pieces == 1 {
+		return .Ok(single)
+	}
+	match multi {
+		.Some(sb) => .Ok(sb.Build())
+		.None => .Ok("")
+	}
+}

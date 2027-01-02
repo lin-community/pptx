@@ -1,0 +1,60 @@
+//! Embedded PNG image and SVG/PNG chart validation & encoding helpers.
+
+import bytes
+import chart
+import image
+
+/// Validated PNG dimensions returned by `InspectPng`.
+pub struct PngInfo {
+	pub width: I64
+	pub height: I64
+}
+
+/// Validates PNG signature & decodes image dimensions using `bytes` and `image.DecodePng`.
+pub fun InspectPng(pngBytes: List[U8]) -> PngInfo ! PptxError {
+	let sig: List[U8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+	if !bytes.HasPrefixBytes(pngBytes, sig) || pngBytes.Len() < 24 {
+		return .Err(PptxErr(.ImageError, "invalid PNG signature or truncated header"))
+	}
+	let decoded = match image.DecodePng(pngBytes) {
+		.Ok(img) => img
+		.Err(e) => return .Err(PptxErr(.ImageError, e))
+	}
+	let ihdrW = match bytes.ReadU32BeSlice(pngBytes.AsSlice(), 16) {
+		.Ok(v) => v as I64
+		.Err(_) => decoded.width
+	}
+	let ihdrH = match bytes.ReadU32BeSlice(pngBytes.AsSlice(), 20) {
+		.Ok(v) => v as I64
+		.Err(_) => decoded.height
+	}
+	if ihdrW <= 0 || ihdrH <= 0 || ihdrW != decoded.width || ihdrH != decoded.height {
+		return .Err(PptxErr(.ImageError, "PNG IHDR dimension mismatch"))
+	}
+	.Ok(PngInfo{ width: decoded.width; height: decoded.height })
+}
+
+/// Encodes an `image.Image` RGBA8 buffer to PNG bytes reusing `image.EncodePng`.
+pub fun EncodeImagePng(img: image.Image) -> List[U8] ! PptxError {
+	match image.EncodePng(img) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(PptxErr(.ImageError, e))
+	}
+}
+
+/// Renders a `chart.ChartSpec` as SVG bytes reusing `chart.RenderSvg`.
+pub fun RenderChartSvgBytes(spec: chart.ChartSpec) -> List[U8] ! PptxError {
+	let svg = match chart.RenderSvg(spec) {
+		.Ok(s) => s
+		.Err(e) => return .Err(PptxErr(.ChartError, e.ToString()))
+	}
+	.Ok(bytes.FromStringBytes(svg))
+}
+
+/// Renders a `chart.ChartSpec` as PNG bytes reusing `chart.RenderPng`.
+pub fun RenderChartPngBytes(spec: chart.ChartSpec, fontBytes: Slice[U8]) -> List[U8] ! PptxError {
+	match chart.RenderPng(spec, fontBytes) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(PptxErr(.ChartError, e.ToString()))
+	}
+}

@@ -10,6 +10,7 @@ pub enum SlideAspect {
 }
 
 def SlideAspect {
+	@Inline
 	pub fun WidthEmu(self) -> I64 {
 		match self {
 			.Ratio16x9 => 12192000 // 1280 px
@@ -17,10 +18,12 @@ def SlideAspect {
 		}
 	}
 
+	@Inline
 	pub fun HeightEmu(self) -> I64 {
 		6858000 // 720 px
 	}
 
+	@Inline
 	pub fun TypeAttr(self) -> String {
 		match self {
 			.Ratio16x9 => "screen16x9"
@@ -80,9 +83,16 @@ def SlideParagraph {
 	}
 
 	pub fun PlainText(self) -> String {
+		let n = self.runs.Len()
+		if n == 0 {
+			return ""
+		}
+		if n == 1 {
+			return self.runs[0].text
+		}
 		let sb = StringBuilder.New()
 		var i: I64 = 0
-		for i < self.runs.Len() {
+		for i < n {
 			sb.Append(self.runs[i].text)
 			i += 1
 		}
@@ -101,9 +111,16 @@ pub struct TextBox {
 
 def TextBox {
 	pub fun PlainText(self) -> String {
+		let n = self.paragraphs.Len()
+		if n == 0 {
+			return ""
+		}
+		if n == 1 {
+			return self.paragraphs[0].PlainText()
+		}
 		let sb = StringBuilder.New()
 		var i: I64 = 0
-		for i < self.paragraphs.Len() {
+		for i < n {
 			if i > 0 {
 				sb.Append("\n")
 			}
@@ -122,6 +139,7 @@ pub enum ShapeKind {
 }
 
 def ShapeKind {
+	@Inline
 	pub fun ToPrst(self) -> String {
 		match self {
 			.Rect => "rect"
@@ -130,6 +148,7 @@ def ShapeKind {
 		}
 	}
 
+	@Inline
 	pub fun FromPrst(val: String) -> ShapeKind {
 		if val == "roundRect" {
 			.RoundRect
@@ -190,6 +209,44 @@ pub enum SlideElement {
 	ImageEl(SlideImage)
 }
 
+fun AppendTableRowPlainText(sb: StringBuilder, row: SlideTableRow) {
+	let cellsSl = row.cells.AsSlice()
+	var ci: I64 = 0
+	for ci < cellsSl.Len() {
+		if ci > 0 {
+			sb.Append("\t")
+		}
+		sb.Append(cellsSl[ci].text)
+		ci += 1
+	}
+}
+
+fun AppendLine(sb: StringBuilder, text: String) {
+	if sb.Len() > 0 {
+		sb.Append("\n")
+	}
+	sb.Append(text)
+}
+
+fun AppendLineIfNonEmpty(sb: StringBuilder, text: String) {
+	if text.Len() == 0 {
+		return
+	}
+	AppendLine(sb, text)
+}
+
+fun AppendTablePlainText(sb: StringBuilder, tbl: SlideTable) {
+	let rowsSl = tbl.rows.AsSlice()
+	var ri: I64 = 0
+	for ri < rowsSl.Len() {
+		if sb.Len() > 0 {
+			sb.Append("\n")
+		}
+		AppendTableRowPlainText(sb, rowsSl[ri])
+		ri += 1
+	}
+}
+
 /// A single presentation slide with elements, optional background color, and speaker notes.
 pub struct Slide {
 	pub elements: List[SlideElement] = []
@@ -235,7 +292,7 @@ def Slide {
 
 	/// Convenience helper adding a bulleted list `TextBox` below the title region.
 	pub fun AddBullets(var self, items: List[String]) {
-		let paras: List[SlideParagraph] = []
+		let paras = List[SlideParagraph].WithCapacity(items.Len())
 		var i: I64 = 0
 		for i < items.Len() {
 			paras.Push(SlideParagraph.Bullet(items[i]))
@@ -308,40 +365,13 @@ def Slide {
 	/// Extracts all visible text (text boxes, shape labels, table cells) on this slide.
 	pub fun ExtractText(self) -> String {
 		let sb = StringBuilder.New()
+		let elemsSl = self.elements.AsSlice()
 		var i: I64 = 0
-		for i < self.elements.Len() {
-			match self.elements[i] {
-				.TextBoxEl(tb) => {
-					if sb.Len() > 0 {
-						sb.Append("\n")
-					}
-					sb.Append(tb.PlainText())
-				}
-				.ShapeEl(sh) => {
-					if sh.text.Len() > 0 {
-						if sb.Len() > 0 {
-							sb.Append("\n")
-						}
-						sb.Append(sh.text)
-					}
-				}
-				.TableEl(tbl) => {
-					var ri: I64 = 0
-					for ri < tbl.rows.Len() {
-						if sb.Len() > 0 {
-							sb.Append("\n")
-						}
-						var ci: I64 = 0
-						for ci < tbl.rows[ri].cells.Len() {
-							if ci > 0 {
-								sb.Append("\t")
-							}
-							sb.Append(tbl.rows[ri].cells[ci].text)
-							ci += 1
-						}
-						ri += 1
-					}
-				}
+		for i < elemsSl.Len() {
+			match elemsSl[i] {
+				.TextBoxEl(tb) => AppendLine(sb, tb.PlainText())
+				.ShapeEl(sh) => AppendLineIfNonEmpty(sb, sh.text)
+				.TableEl(tbl) => AppendTablePlainText(sb, tbl)
 				.ImageEl(_) => {}
 			}
 			i += 1
@@ -352,9 +382,10 @@ def Slide {
 	/// Returns all embedded images/charts placed on this slide.
 	pub fun Images(self) -> List[SlideImage] {
 		let out: List[SlideImage] = []
+		let elemsSl = self.elements.AsSlice()
 		var i: I64 = 0
-		for i < self.elements.Len() {
-			match self.elements[i] {
+		for i < elemsSl.Len() {
+			match elemsSl[i] {
 				.ImageEl(img) => out.Push(img)
 				_ => {}
 			}
@@ -387,12 +418,13 @@ def Presentation {
 	/// Extracts text from every slide separated by blank lines.
 	pub fun ExtractAllText(self) -> String {
 		let sb = StringBuilder.New()
+		let slidesSl = self.slides.AsSlice()
 		var i: I64 = 0
-		for i < self.slides.Len() {
+		for i < slidesSl.Len() {
 			if i > 0 {
 				sb.Append("\n\n")
 			}
-			sb.Append(self.slides[i].ExtractText())
+			sb.Append(slidesSl[i].ExtractText())
 			i += 1
 		}
 		sb.Build()

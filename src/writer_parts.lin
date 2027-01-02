@@ -1,0 +1,383 @@
+//! Zero-copy `List[U8]` XML builders for PresentationML slides, shapes, tables, notes, and manifests.
+
+fun WriteXfrmBytes(buf: List[U8], rect: Rect) {
+	PushStr(buf, "<a:xfrm><a:off x=\"")
+	PushI64Bytes(buf, PxToEmu(rect.x))
+	PushStr(buf, #"" y=""#)
+	PushI64Bytes(buf, PxToEmu(rect.y))
+	PushStr(buf, #""/><a:ext cx=""#)
+	PushI64Bytes(buf, PxToEmu(rect.w))
+	PushStr(buf, #"" cy=""#)
+	PushI64Bytes(buf, PxToEmu(rect.h))
+	PushStr(buf, "\"/></a:xfrm>")
+}
+
+fun WriteSolidFillBytes(buf: List[U8], colorHex: String) -> Unit ! PptxError {
+	PushStr(buf, "<a:solidFill><a:srgbClr val=\"")
+	try AppendXmlAttrBytes(buf, CleanHexColor(colorHex))
+	PushStr(buf, "\"/></a:solidFill>")
+	.Ok(.())
+}
+
+fun WriteRunBytes(buf: List[U8], run: TextRun) -> Unit ! PptxError {
+	PushStr(buf, "<a:r><a:rPr")
+	let s = run.style
+	if s.bold {
+		PushStr(buf, #" b="1""#)
+	}
+	if s.italic {
+		PushStr(buf, #" i="1""#)
+	}
+	if s.underline {
+		PushStr(buf, #" u="sng""#)
+	}
+	if s.fontSizePt > 0 {
+		PushStr(buf, " sz=\"")
+		PushI64Bytes(buf, s.fontSizePt * 100)
+		buf.Push(b'"')
+	}
+	if s.colorHex.Len() > 0 || s.fontFamily.Len() > 0 {
+		buf.Push(b'>')
+		if s.colorHex.Len() > 0 {
+			try WriteSolidFillBytes(buf, s.colorHex)
+		}
+		if s.fontFamily.Len() > 0 {
+			PushStr(buf, "<a:latin typeface=\"")
+			try AppendXmlAttrBytes(buf, s.fontFamily)
+			PushStr(buf, "\"/>")
+		}
+		PushStr(buf, "</a:rPr><a:t>")
+	} else {
+		PushStr(buf, "/><a:t>")
+	}
+	try AppendXmlTextBytes(buf, run.text)
+	PushStr(buf, "</a:t></a:r>")
+	.Ok(.())
+}
+
+fun WriteParagraphBytes(buf: List[U8], p: SlideParagraph) -> Unit ! PptxError {
+	PushStr(buf, "<a:p>")
+	let hasAlign = p.align.Len() > 0 && p.align != "l"
+	if hasAlign || p.bullet {
+		PushStr(buf, "<a:pPr")
+		if hasAlign {
+			PushStr(buf, " algn=\"")
+			try AppendXmlAttrBytes(buf, p.align)
+			buf.Push(b'"')
+		}
+		if p.bullet {
+			PushStr(buf, #"><a:buChar char="•"/></a:pPr>"#)
+		} else {
+			PushStr(buf, "/>")
+		}
+	}
+	let runsSl = p.runs.AsSlice()
+	var ri: I64 = 0
+	for ri < runsSl.Len() {
+		try WriteRunBytes(buf, runsSl[ri])
+		ri += 1
+	}
+	PushStr(buf, "</a:p>")
+	.Ok(.())
+}
+
+fun WriteTextBoxBytes(buf: List[U8], id: I64, tb: TextBox) -> Unit ! PptxError {
+	PushStr(buf, "<p:sp><p:nvSpPr><p:cNvPr id=\"")
+	PushI64Bytes(buf, id)
+	PushStr(buf, #"" name=""#)
+	try AppendXmlAttrBytes(buf, tb.name)
+	PushStr(buf, #""/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>"#)
+	WriteXfrmBytes(buf, tb.rect)
+	PushStr(buf, #"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#)
+	if tb.fillHex.Len() > 0 {
+		try WriteSolidFillBytes(buf, tb.fillHex)
+	}
+	if tb.borderHex.Len() > 0 {
+		PushStr(buf, "<a:ln>")
+		try WriteSolidFillBytes(buf, tb.borderHex)
+		PushStr(buf, "</a:ln>")
+	}
+	PushStr(buf, "</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>")
+	let parasSl = tb.paragraphs.AsSlice()
+	if parasSl.Len() == 0 {
+		PushStr(buf, "<a:p/>")
+	} else {
+		var pi: I64 = 0
+		for pi < parasSl.Len() {
+			try WriteParagraphBytes(buf, parasSl[pi])
+			pi += 1
+		}
+	}
+	PushStr(buf, "</p:txBody></p:sp>")
+	.Ok(.())
+}
+
+fun WriteShapeBytes(buf: List[U8], id: I64, sh: Shape) -> Unit ! PptxError {
+	PushStr(buf, "<p:sp><p:nvSpPr><p:cNvPr id=\"")
+	PushI64Bytes(buf, id)
+	PushStr(buf, #"" name=""#)
+	try AppendXmlAttrBytes(buf, sh.name)
+	PushStr(buf, "\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>")
+	WriteXfrmBytes(buf, sh.rect)
+	PushStr(buf, "<a:prstGeom prst=\"")
+	PushStr(buf, sh.kind.ToPrst())
+	PushStr(buf, "\"><a:avLst/></a:prstGeom>")
+	if sh.fillHex.Len() > 0 {
+		try WriteSolidFillBytes(buf, sh.fillHex)
+	}
+	if sh.borderHex.Len() > 0 {
+		PushStr(buf, "<a:ln>")
+		try WriteSolidFillBytes(buf, sh.borderHex)
+		PushStr(buf, "</a:ln>")
+	}
+	PushStr(buf, "</p:spPr>")
+	if sh.text.Len() > 0 {
+		PushStr(buf, "<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr/><a:t>")
+		try AppendXmlTextBytes(buf, sh.text)
+		PushStr(buf, "</a:t></a:r></a:p></p:txBody>")
+	}
+	PushStr(buf, "</p:sp>")
+	.Ok(.())
+}
+
+fun WriteTableRowBytes(buf: List[U8], row: SlideTableRow, rowHEmu: I64) -> Unit ! PptxError {
+	let cellsSl = row.cells.AsSlice()
+	PushStr(buf, "<a:tr h=\"")
+	PushI64Bytes(buf, rowHEmu)
+	PushStr(buf, "\">")
+	var j: I64 = 0
+	for j < cellsSl.Len() {
+		let cell = cellsSl[j]
+		if cell.bold {
+			PushStr(buf, #"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr b="1"/><a:t>"#)
+		} else {
+			PushStr(buf, "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr/><a:t>")
+		}
+		try AppendXmlTextBytes(buf, cell.text)
+		PushStr(buf, "</a:t></a:r></a:p></a:txBody>")
+		if cell.bgHex.Len() > 0 {
+			PushStr(buf, "<a:tcPr>")
+			try WriteSolidFillBytes(buf, cell.bgHex)
+			PushStr(buf, "</a:tcPr>")
+		}
+		PushStr(buf, "</a:tc>")
+		j += 1
+	}
+	PushStr(buf, "</a:tr>")
+	.Ok(.())
+}
+
+fun WriteTableBytes(buf: List[U8], id: I64, tbl: SlideTable) -> Unit ! PptxError {
+	PushStr(buf, "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"")
+	PushI64Bytes(buf, id)
+	PushStr(buf, #"" name=""#)
+	try AppendXmlAttrBytes(buf, tbl.name)
+	PushStr(buf, #""/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=""#)
+	PushI64Bytes(buf, PxToEmu(tbl.rect.x))
+	PushStr(buf, #"" y=""#)
+	PushI64Bytes(buf, PxToEmu(tbl.rect.y))
+	PushStr(buf, #""/><a:ext cx=""#)
+	PushI64Bytes(buf, PxToEmu(tbl.rect.w))
+	PushStr(buf, #"" cy=""#)
+	PushI64Bytes(buf, PxToEmu(tbl.rect.h))
+	PushStr(
+		buf,
+		#""/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid>"#,
+	)
+	let rowsSl = tbl.rows.AsSlice()
+	var maxCols: I64 = 0
+	var rIdx: I64 = 0
+	for rIdx < rowsSl.Len() {
+		if rowsSl[rIdx].cells.Len() > maxCols {
+			maxCols = rowsSl[rIdx].cells.Len()
+		}
+		rIdx += 1
+	}
+	let colWidthsSl = tbl.colWidthsPx.AsSlice()
+	var ci: I64 = 0
+	for ci < maxCols {
+		let colPx = if ci < colWidthsSl.Len() && colWidthsSl[ci] > 0 {
+			colWidthsSl[ci]
+		} else if maxCols > 0 {
+			tbl.rect.w / maxCols
+		} else {
+			120
+		}
+		PushStr(buf, "<a:gridCol w=\"")
+		PushI64Bytes(buf, PxToEmu(colPx))
+		PushStr(buf, "\"/>")
+		ci += 1
+	}
+	PushStr(buf, "</a:tblGrid>")
+	let rowH = if rowsSl.Len() > 0 {
+		tbl.rect.h / rowsSl.Len()
+	} else {
+		40
+	}
+	let rowHEmu = PxToEmu(rowH)
+	var ri: I64 = 0
+	for ri < rowsSl.Len() {
+		try WriteTableRowBytes(buf, rowsSl[ri], rowHEmu)
+		ri += 1
+	}
+	PushStr(buf, "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
+	.Ok(.())
+}
+
+fun WritePicBytes(buf: List[U8], id: I64, img: SlideImage, ridNum: I64) -> Unit ! PptxError {
+	PushStr(buf, "<p:pic><p:nvPicPr><p:cNvPr id=\"")
+	PushI64Bytes(buf, id)
+	PushStr(buf, #"" name=""#)
+	try AppendXmlAttrBytes(buf, img.altText)
+	PushStr(buf, #""/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId"#)
+	PushI64Bytes(buf, ridNum)
+	PushStr(buf, "\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>")
+	WriteXfrmBytes(buf, img.rect)
+	PushStr(buf, #"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#)
+	.Ok(.())
+}
+
+fun BuildNotesBytes(buf: List[U8], notesText: String) -> Unit ! PptxError {
+	buf.Clear()
+	PushStr(
+		buf,
+		#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr/><a:t>"#,
+	)
+	try AppendXmlTextBytes(buf, notesText)
+	PushStr(buf, "</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>")
+	.Ok(.())
+}
+
+fun BuildNotesRelsBytes(buf: List[U8], slideNum: I64) {
+	buf.Clear()
+	PushStr(
+		buf,
+		#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide"#,
+	)
+	PushI64Bytes(buf, slideNum)
+	PushStr(buf, ".xml\"/></Relationships>")
+}
+
+fun BuildPresentationBytes(buf: List[U8], pres: Presentation) {
+	buf.Clear()
+	let n = pres.slides.Len()
+	PushStr(
+		buf,
+		#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>"#,
+	)
+	var si: I64 = 0
+	for si < n {
+		PushStr(buf, "<p:sldId id=\"")
+		PushI64Bytes(buf, 256 + si)
+		PushStr(buf, #"" r:id="rId"#)
+		PushI64Bytes(buf, 2 + si)
+		PushStr(buf, "\"/>")
+		si += 1
+	}
+	PushStr(buf, "</p:sldIdLst><p:sldSz cx=\"")
+	PushI64Bytes(buf, pres.aspect.WidthEmu())
+	PushStr(buf, #"" cy=""#)
+	PushI64Bytes(buf, pres.aspect.HeightEmu())
+	PushStr(buf, #"" type=""#)
+	PushStr(buf, pres.aspect.TypeAttr())
+	PushStr(buf, #""/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>"#)
+}
+
+fun BuildPresentationRelsBytes(buf: List[U8], slideCount: I64) {
+	buf.Clear()
+	PushStr(
+		buf,
+		#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>"#,
+	)
+	var si: I64 = 0
+	for si < slideCount {
+		PushStr(buf, "<Relationship Id=\"rId")
+		PushI64Bytes(buf, 2 + si)
+		PushStr(
+			buf,
+			#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide"#,
+		)
+		PushI64Bytes(buf, si + 1)
+		PushStr(buf, ".xml\"/>")
+		si += 1
+	}
+	PushStr(buf, "</Relationships>")
+}
+
+struct SlideMediaRel {
+	ridNum: I64
+	mediaSeq: I64
+	isSvg: Bool
+}
+
+fun BuildSlideRelsBytes(buf: List[U8], slideNum: I64, hasNotes: Bool, mediaRels: List[SlideMediaRel]) {
+	buf.Clear()
+	PushStr(
+		buf,
+		#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>"#,
+	)
+	if hasNotes {
+		PushStr(
+			buf,
+			#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide"#,
+		)
+		PushI64Bytes(buf, slideNum)
+		PushStr(buf, ".xml\"/>")
+	}
+	let sl = mediaRels.AsSlice()
+	var i: I64 = 0
+	for i < sl.Len() {
+		let m = sl[i]
+		PushStr(buf, "<Relationship Id=\"rId")
+		PushI64Bytes(buf, m.ridNum)
+		PushStr(
+			buf,
+			#"" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/media"#,
+		)
+		PushI64Bytes(buf, m.mediaSeq)
+		if m.isSvg {
+			PushStr(buf, ".svg\"/>")
+		} else {
+			PushStr(buf, ".png\"/>")
+		}
+		i += 1
+	}
+	PushStr(buf, "</Relationships>")
+}
+
+fun BuildContentTypesBytes(buf: List[U8], slideCount: I64, notesIndices: List[I64], hasPng: Bool, hasSvg: Bool) {
+	buf.Clear()
+	let notesSl = notesIndices.AsSlice()
+	PushStr(
+		buf,
+		#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>"#,
+	)
+	if hasPng {
+		PushStr(buf, #"<Default Extension="png" ContentType="image/png"/>"#)
+	}
+	if hasSvg {
+		PushStr(buf, #"<Default Extension="svg" ContentType="image/svg+xml"/>"#)
+	}
+	PushStr(
+		buf,
+		#"<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
+	)
+	var i: I64 = 1
+	for i <= slideCount {
+		PushStr(buf, "<Override PartName=\"/ppt/slides/slide")
+		PushI64Bytes(buf, i)
+		PushStr(buf, #".xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"#)
+		i += 1
+	}
+	var ni: I64 = 0
+	for ni < notesSl.Len() {
+		PushStr(buf, "<Override PartName=\"/ppt/notesSlides/notesSlide")
+		PushI64Bytes(buf, notesSl[ni])
+		PushStr(
+			buf,
+			#".xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>"#,
+		)
+		ni += 1
+	}
+	PushStr(buf, "</Types>")
+}

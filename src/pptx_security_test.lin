@@ -1,0 +1,316 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+import zip
+
+fun BuildZipBytes(t: ^testing.Test, parts: List[struct(String, String, Bool)]) -> List[U8] {
+	var zw = zip.Writer.New()
+	var i: I64 = 0
+	for i < parts.Len() {
+		let p = parts[i]
+		let raw = bytes.FromStringBytes(p.1)
+		let res = if p.2 {
+			zw.AddDeflate(p.0, raw)
+		} else {
+			zw.AddStore(p.0, raw)
+		}
+		match res {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("zip add failed: ${e.ToString()}")
+				panic e.ToString()
+			}
+		}
+		i += 1
+	}
+	match zw.Finish() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("zip finish failed: ${e.ToString()}")
+			panic e.ToString()
+		}
+	}
+}
+
+/// Patches the first Central Directory header's Unix externalAttr to symlink mode (`0xA1FF0000`).
+fun PatchFirstCdEntryToSymlink(raw: List[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(raw.Len())
+	out.AppendSlice(raw.AsSlice())
+	let n = out.Len()
+	var i: I64 = 0
+	for i + 46 <= n {
+		if out[i] == 0x50u8 && out[i + 1] == 0x4Bu8 && out[i + 2] == 0x01u8 && out[i + 3] == 0x02u8 {
+			out[i + 38] = 0x00u8
+			out[i + 39] = 0x00u8
+			out[i + 40] = 0xFFu8
+			out[i + 41] = 0xA1u8
+			break
+		}
+		i += 1
+	}
+	out
+}
+
+/// Builds a ZIP with two Central Directory entries sharing the same name by renaming the second entry in-place.
+fun MakeDuplicateEntryZip(t: ^testing.Test) -> List[U8] {
+	let base = BuildZipBytes(t, [
+		.("ppt/presentation.xml", #"<?xml version="1.0"?><p:presentation/>"#, false),
+		.("ppt/presentatio2.xml", #"<?xml version="1.0"?><p:presentation/>"#, false),
+	])
+	let out = List[U8].WithCapacity(base.Len())
+	out.AppendSlice(base.AsSlice())
+	let needle = "ppt/presentatio2.xml".Bytes()
+	let repl = "ppt/presentation.xml".Bytes()
+	let n = out.Len()
+	var i: I64 = 0
+	for i + needle.Len() <= n {
+		var matched = true
+		var k: I64 = 0
+		for k < needle.Len() {
+			if out[i + k] != needle[k] {
+				matched = false
+				break
+			}
+			k += 1
+		}
+		if matched {
+			var j: I64 = 0
+			for j < repl.Len() {
+				out[i + j] = repl[j]
+				j += 1
+			}
+		}
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestSecuritySymlinkEntryRejected(t: ^testing.Test) {
+	let base = BuildZipBytes(t, [.("ppt/presentation.xml", #"<?xml version="1.0"?><p:presentation/>"#, false)])
+	let symlinkZip = PatchFirstCdEntryToSymlink(base)
+	match ParsePptx(symlinkZip) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("symlink ZIP entry must be rejected by ParsePptx")
+	}
+	let arch = match zip.Archive.Open(symlinkZip) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("zip open failed: ${e.ToString()}")
+			return
+		}
+	}
+	match SafeReadBytes(arch, "ppt/presentation.xml", PptxLimits.Default()) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("symlink ZIP entry must be rejected by SafeReadBytes")
+	}
+}
+
+@Test
+fun TestSecurityDuplicateZipEntryRejected(t: ^testing.Test) {
+	let dupZip = MakeDuplicateEntryZip(t)
+	match ParsePptx(dupZip) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.InvalidPackage)
+		.Ok(_) => t.Fail("duplicate ZIP entry name must fail closed with InvalidPackage")
+	}
+}
+
+@Test
+fun TestSecurityExternalRelationshipsRejected(t: ^testing.Test) {
+	let presXml = #"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#
+
+	// 1. External slide target in presentation.xml.rels
+	let extSlideZip = BuildZipBytes(t, [
+		.("ppt/presentation.xml", presXml, false),
+		.("ppt/_rels/presentation.xml.rels", #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml" TargetMode="External"/></Relationships>"#, false),
+		.("ppt/slides/slide1.xml", #"<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sld>"#, false),
+	])
+	match ParsePptx(extSlideZip) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("TargetMode=External on slide relationship must fail closed")
+	}
+
+	// 2. External notesSlide target in slide1.xml.rels
+	let presRelsOk = #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#
+	let extNotesZip = BuildZipBytes(t, [
+		.("ppt/presentation.xml", presXml, false),
+		.("ppt/_rels/presentation.xml.rels", presRelsOk, false),
+		.("ppt/slides/slide1.xml", #"<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sld>"#, false),
+		.("ppt/slides/_rels/slide1.xml.rels", #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml" TargetMode="External"/></Relationships>"#, false),
+	])
+	match ParsePptx(extNotesZip) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("TargetMode=External on notesSlide relationship must fail closed")
+	}
+
+	// 3. External image target on <a:blip r:embed="rId3"/>
+	let picSlideXml = #"<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:pic><p:nvPicPr><p:cNvPr id="2" name="pic"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"/></p:blipFill><p:spPr/></p:pic></p:spTree></p:cSld></p:sld>"#
+	let extPicZip = BuildZipBytes(t, [
+		.("ppt/presentation.xml", presXml, false),
+		.("ppt/_rels/presentation.xml.rels", presRelsOk, false),
+		.("ppt/slides/slide1.xml", picSlideXml, false),
+		.("ppt/slides/_rels/slide1.xml.rels", #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/media1.png" TargetMode="External"/></Relationships>"#, false),
+	])
+	match ParsePptx(extPicZip) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("TargetMode=External on embedded image must fail closed")
+	}
+}
+
+@Test
+fun TestSecurityXxeBillionLaughsAcrossOoxmlParts(t: ^testing.Test) {
+	let presOk = #"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#
+	let presRelsOk = #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#
+	let slideOk = #"<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sld>"#
+	let laughs = #"<?xml version="1.0"?><!DOCTYPE s [<!ENTITY a "lol"><!ENTITY b "&a;&a;">]><p:sld>&b;</p:sld>"#
+
+	// 1. XXE in _rels/.rels
+	let z1 = BuildZipBytes(t, [
+		.("_rels/.rels", #"<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x "y">]><Relationships/>"#, true),
+		.("ppt/presentation.xml", presOk, false),
+	])
+	match ParsePptx(z1) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.XmlError)
+		.Ok(_) => t.Fail("DTD in _rels/.rels must fail with XmlError")
+	}
+
+	// 2. XXE in docProps/core.xml
+	let z2 = BuildZipBytes(t, [
+		.("docProps/core.xml", #"<?xml version="1.0"?><!DOCTYPE c [<!ENTITY x "y">]><cp:coreProperties/>"#, false),
+		.("ppt/presentation.xml", presOk, false),
+	])
+	match ParsePptx(z2) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.XmlError)
+		.Ok(_) => t.Fail("DTD in docProps/core.xml must fail with XmlError")
+	}
+
+	// 3. Billion Laughs entity expansion in slide1.xml
+	let z3 = BuildZipBytes(t, [
+		.("ppt/presentation.xml", presOk, false),
+		.("ppt/_rels/presentation.xml.rels", presRelsOk, false),
+		.("ppt/slides/slide1.xml", laughs, true),
+	])
+	match ParsePptx(z3) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.XmlError)
+		.Ok(_) => t.Fail("Billion Laughs in slide1.xml must fail with XmlError")
+	}
+
+	// 4. Undeclared entity reference in notesSlide1.xml
+	let slideRelsNotes = #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#
+	let z4 = BuildZipBytes(t, [
+		.("ppt/presentation.xml", presOk, false),
+		.("ppt/_rels/presentation.xml.rels", presRelsOk, false),
+		.("ppt/slides/slide1.xml", slideOk, false),
+		.("ppt/slides/_rels/slide1.xml.rels", slideRelsNotes, false),
+		.("ppt/notesSlides/notesSlide1.xml", #"<?xml version="1.0"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>&xxe;</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#, false),
+	])
+	match ParsePptx(z4) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.XmlError)
+		.Ok(_) => t.Fail("undeclared entity in notesSlide1.xml must fail with XmlError")
+	}
+}
+
+@Test
+fun TestSecurityXmlAttrByteAndSlideAmplificationCaps(t: ^testing.Test) {
+	// 1. XML attribute bomb exceeds maxXmlAttributes
+	let attrZip = BuildZipBytes(t, [
+		.("ppt/presentation.xml", #"<?xml version="1.0"?><p:presentation a1="1" a2="2" a3="3" a4="4" a5="5"/>"#, false),
+	])
+	var strictAttr = PptxLimits.Default()
+	strictAttr.maxXmlAttributes = 3
+	match ParsePptxWithLimits(attrZip, strictAttr) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("maxXmlAttributes cap must fail closed with LimitExceeded")
+	}
+
+	// 2. maxXmlBytes cap enforced on both stored and deflated XML parts
+	var strictXmlBytes = PptxLimits.Default()
+	strictXmlBytes.maxXmlBytes = 32
+	match ParsePptxWithLimits(attrZip, strictXmlBytes) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("maxXmlBytes cap on stored XML must fail closed with LimitExceeded")
+	}
+	let deflAttrZip = BuildZipBytes(t, [
+		.("ppt/presentation.xml", #"<?xml version="1.0"?><p:presentation a1="1" a2="2" a3="3" a4="4" a5="5"/>"#, true),
+	])
+	match ParsePptxWithLimits(deflAttrZip, strictXmlBytes) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("maxXmlBytes cap on deflated XML must fail closed with LimitExceeded")
+	}
+
+	// 3. Slide reference amplification bomb (repeated <p:sldId> > maxEntries)
+	let sb = StringBuilder.New()
+	sb.Append(#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>"#)
+	var i: I64 = 0
+	for i < 16 {
+		sb.Append(#"<p:sldId id="256" r:id="rId2"/>"#)
+		i += 1
+	}
+	sb.Append("</p:sldIdLst></p:presentation>")
+	let ampZip = BuildZipBytes(t, [
+		.("ppt/presentation.xml", sb.Build(), false),
+		.("ppt/_rels/presentation.xml.rels", #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#, false),
+		.("ppt/slides/slide1.xml", #"<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sld>"#, false),
+	])
+	var tightEntries = PptxLimits.Default()
+	tightEntries.maxEntries = 10
+	match ParsePptxWithLimits(ampZip, tightEntries) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("repeated slide references exceeding maxEntries must trigger LimitExceeded")
+	}
+}
+
+@Test
+fun TestSecurityNotesMediaRelTraversalAndPathHardening(t: ^testing.Test) {
+	let presOk = #"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#
+	let presRelsOk = #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#
+
+	// 1. Media target traversal in slide1.xml.rels
+	let picSlideXml = #"<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:pic><p:nvPicPr><p:cNvPr id="2" name="pic"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId3"/></p:blipFill><p:spPr/></p:pic></p:spTree></p:cSld></p:sld>"#
+	let badPicZip = BuildZipBytes(t, [
+		.("ppt/presentation.xml", presOk, false),
+		.("ppt/_rels/presentation.xml.rels", presRelsOk, false),
+		.("ppt/slides/slide1.xml", picSlideXml, false),
+		.("ppt/slides/_rels/slide1.xml.rels", #"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../../../etc/shadow"/></Relationships>"#, false),
+	])
+	match ParsePptx(badPicZip) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("media relationship traversal must trigger PathTraversal")
+	}
+
+	// 2. Windows drive prefix, reserved device names, and NUL bytes rejected
+	match ValidatePartPath("C:ppt/slides/slide1.xml") {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("Windows drive prefix must fail")
+	}
+	match ValidatePartPath("ppt/CON.xml") {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("Windows reserved device name must fail")
+	}
+	match ValidatePartPath("ppt/slide\0.xml") {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.PathTraversal)
+		.Ok(_) => t.Fail("NUL byte in part path must fail")
+	}
+
+	// 3. Pre-decompression cumulative budget enforced in SafeReadBytesBudgeted / SafeReadXmlBudgeted
+	let z = BuildZipBytes(t, [.("ppt/presentation.xml", presOk, true)])
+	let arch = match zip.Archive.Open(z) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("zip open failed: ${e.ToString()}")
+			return
+		}
+	}
+	var tight = PptxLimits.Default()
+	tight.maxTotalBytes = 100
+	let spent = box 90
+	match SafeReadBytesBudgeted(arch, "ppt/presentation.xml", tight, spent) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("SafeReadBytesBudgeted must reject when remaining budget is insufficient")
+	}
+	match SafeReadXmlBudgeted(arch, "ppt/presentation.xml", tight, spent) {
+		.Err(e) => t.Equal(e.Kind(), PptxErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("SafeReadXmlBudgeted must reject when remaining budget is insufficient")
+	}
+}

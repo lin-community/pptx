@@ -1,0 +1,197 @@
+//! Zero-DOM streaming `XmlSliceReader` parser for DrawingML `<p:graphicFrame>` / `<a:tbl>` tables.
+
+import xml
+
+fun ParseCellTxBodySummary(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+) -> struct(String, Bool) ! PptxError {
+	let paras = try ParseTxBodyParagraphsStream(var rd, partName, ownDepth)
+	if paras.Len() == 0 {
+		return .Ok(.("", false))
+	}
+	let text = paras[0].PlainText()
+	let bold = paras[0].runs.Len() > 0 && paras[0].runs[0].style.bold
+	.Ok(.(text, bold))
+}
+
+fun ParseTableCellStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> SlideTableCell ! PptxError {
+	var text = ""
+	var bold = false
+	var bgHex = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind != .StartElement || rd.Depth() != childDepth {
+			continue
+		}
+		if SliceEq(tok.name, "a:txBody") {
+			let summary = try ParseCellTxBodySummary(var rd, partName, childDepth)
+			text = summary.0
+			bold = summary.1
+		} else if SliceEq(tok.name, "a:tcPr") {
+			bgHex = try ParseSolidFillParentStream(var rd, partName, childDepth)
+		}
+	}
+	.Ok(SlideTableCell{ text: text; bgHex: bgHex; bold: bold })
+}
+
+fun ParseTableRowStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> SlideTableRow ! PptxError {
+	let cells = List[SlideTableCell].WithCapacity(4)
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:tc") {
+			cells.Push(try ParseTableCellStream(var rd, partName, childDepth))
+		}
+	}
+	.Ok(SlideTableRow{ cells: cells })
+}
+
+fun ParseTblGridStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	colWidths: List[I64],
+) -> Unit ! PptxError {
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:gridCol") {
+			let w = try ReadSingleAttrIntStream(var rd, partName, childDepth, "w", 0)
+			colWidths.Push(EmuToPx(w))
+		}
+	}
+	.Ok(.())
+}
+
+fun ParseTblStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	name: String,
+	rect: Rect,
+) -> SlideTable ! PptxError {
+	let colWidths = List[I64].WithCapacity(4)
+	let rows = List[SlideTableRow].WithCapacity(4)
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "a:tblGrid") {
+				try ParseTblGridStream(var rd, partName, childDepth, colWidths)
+			} else if SliceEq(tok.name, "a:tr") {
+				rows.Push(try ParseTableRowStream(var rd, partName, childDepth))
+			}
+		}
+	}
+	.Ok(SlideTable{
+		name: name
+		rect: rect
+		rows: rows
+		colWidthsPx: colWidths
+	})
+}
+
+fun ParseGraphicDataStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	name: String,
+	rect: Rect,
+) -> ?SlideTable ! PptxError {
+	var found: ?SlideTable = .None
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:tbl") {
+			found = .Some(try ParseTblStream(var rd, partName, childDepth, name, rect))
+		}
+	}
+	.Ok(found)
+}
+
+fun ParseGraphicStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	name: String,
+	rect: Rect,
+) -> ?SlideTable ! PptxError {
+	var found: ?SlideTable = .None
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:graphicData") {
+			found = try ParseGraphicDataStream(var rd, partName, childDepth, name, rect)
+		}
+	}
+	.Ok(found)
+}
+
+fun ParseNvGraphicNameStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> String ! PptxError {
+	var name = "Table"
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "p:cNvPr") {
+			name = try ReadSingleAttrElemStream(var rd, partName, childDepth, "name", "Table")
+		}
+	}
+	.Ok(name)
+}
+
+/// Parses `<p:graphicFrame>` into an optional `SlideTable` using zero-DOM streaming.
+fun ParseGraphicFrameTableStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+) -> ?SlideTable ! PptxError {
+	var name = "Table"
+	var rect = Rect{
+		x: 0
+		y: 0
+		w: 0
+		h: 0
+	}
+	var found: ?SlideTable = .None
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "p:nvGraphicFramePr") {
+				name = try ParseNvGraphicNameStream(var rd, partName, childDepth)
+			} else if SliceEq(tok.name, "p:xfrm") {
+				rect = try ParseXfrmStream(var rd, partName, childDepth)
+			} else if SliceEq(tok.name, "a:graphic") {
+				found = try ParseGraphicStream(var rd, partName, childDepth, name, rect)
+			}
+		}
+	}
+	.Ok(found)
+}

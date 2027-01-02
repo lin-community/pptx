@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -22,6 +22,11 @@ Structured error types for `pptx`.
 - `pub fun PptxError.New(kind: PptxErrorKind, message: String) -> PptxError`
 - `pub fun PptxError.Kind(self) -> PptxErrorKind`
 - `pub fun PptxError.ToString(self) -> String`
+- `pub struct PngInfo { pub width: I64 pub height: I64 }` — Validated PNG dimensions returned by `InspectPng`.
+- `pub fun InspectPng(pngBytes: List[U8]) -> Result[PngInfo,PptxError]` — Validates PNG signature & decodes image dimensions using `bytes` and `image.DecodePng`.
+- `pub fun EncodeImagePng(img: image.Image) -> Result[List[U8],PptxError]` — Encodes an `image.Image` RGBA8 buffer to PNG bytes reusing `image.EncodePng`.
+- `pub fun RenderChartSvgBytes(spec: chart.ChartSpec) -> Result[List[U8],PptxError]` — Renders a `chart.ChartSpec` as SVG bytes reusing `chart.RenderSvg`.
+- `pub fun RenderChartPngBytes(spec: chart.ChartSpec, fontBytes: Slice[U8]) -> Result[List[U8],PptxError]` — Renders a `chart.ChartSpec` as PNG bytes reusing `chart.RenderPng`.
 - `pub struct PptxLimits { pub maxEntries: I64 pub maxEntryBytes: I64 pub maxTotalBytes: I64 pub maxCompressionRatio: I64 pub maxXmlDepth: I64 pub maxXmlAttributes: I64 pub maxXmlBytes: I64 }` — Resource and anti-bomb limits enforced when reading `.pptx` archives and XML parts.
 - `pub fun PptxLimits.Default() -> PptxLimits`
 - `pub fun PptxLimits.ToZipLimits(self) -> zip.SecurityLimits`
@@ -31,27 +36,22 @@ Structured error types for `pptx`.
 - `pub fun ValidatePartPath(path: String) -> Result[String,PptxError]` — Rejects path traversal (`..`), absolute paths, backslashes, NUL bytes, and invalid ZIP entry names.
 - `pub fun ResolveRelTarget(baseDir: String, target: String) -> Result[String,PptxError]` — Resolves a relative OPC target inside `baseDir` (e.g. `"ppt/slides"` + `"../media/image1.png"` -> `"ppt/media/image1.png"`).
 - `pub fun SafeReadBytes(archive: zip.Archive, name: String, limits: PptxLimits) -> Result[List[U8],PptxError]` — Reads raw bytes of an archive part enforcing path validation and `limits`.
-- `pub fun SafeReadXml(archive: zip.Archive, name: String, limits: PptxLimits) -> Result[xml.XmlDoc,PptxError]` — Reads and strictly parses an XML part using `xml.ParseWith` (DTD/ENTITY expansion disabled).
+- `pub fun SafeReadXml(archive: zip.Archive, name: String, limits: PptxLimits) -> Result[xml.XmlDoc,PptxError]` — Reads and strictly parses an XML part using `xml.ParseSliceWith` (DTD/ENTITY expansion disabled).
 - `pub fun SafeReadBytesBudgeted(archive: zip.Archive, name: String, limits: PptxLimits, totalRead: ^I64) -> Result[List[U8],PptxError]` — Reads raw bytes of an archive part enforcing path validation, `limits`, and a cumulative
-- `pub fun SafeReadXmlBudgeted(archive: zip.Archive, name: String, limits: PptxLimits, totalRead: ^I64) -> Result[xml.XmlDoc,PptxError]` — Reads and strictly parses an XML part using `xml.ParseWith` while charging `totalRead`.
-- `pub fun AddXmlPart(var w: zip.Writer, name: String, xmlText: String) -> Result[Unit,PptxError]` — Writes UTF-8 XML text into a `zip.Writer` using Deflate compression.
+- `pub fun SafeReadXmlBudgeted(archive: zip.Archive, name: String, limits: PptxLimits, totalRead: ^I64) -> Result[xml.XmlDoc,PptxError]` — Reads and strictly parses an XML part using `xml.ParseSliceWith` while charging `totalRead`.
+- `pub fun AddXmlPart(var w: zip.Writer, name: String, xmlText: String) -> Result[Unit,PptxError]` — Writes UTF-8 XML text into a `zip.Writer` using Deflate compression without copying into a temporary `List[U8]`.
 - `pub fun AddMediaPart(var w: zip.Writer, name: String, data: List[U8], compress: Bool) -> Result[Unit,PptxError]` — Writes binary media bytes into a `zip.Writer`.
-- `pub struct PngInfo { pub width: I64 pub height: I64 }` — Validated PNG dimensions returned by `InspectPng`.
-- `pub fun InspectPng(pngBytes: List[U8]) -> Result[PngInfo,PptxError]` — Validates PNG signature & decodes image dimensions using `bytes` and `image.DecodePng`.
-- `pub fun EncodeImagePng(img: image.Image) -> Result[List[U8],PptxError]` — Encodes an `image.Image` RGBA8 buffer to PNG bytes reusing `image.EncodePng`.
-- `pub fun RenderChartSvgBytes(spec: chart.ChartSpec) -> Result[List[U8],PptxError]` — Renders a `chart.ChartSpec` as SVG bytes reusing `chart.RenderSvg`.
-- `pub fun RenderChartPngBytes(spec: chart.ChartSpec, fontBytes: Slice[U8]) -> Result[List[U8],PptxError]` — Renders a `chart.ChartSpec` as PNG bytes reusing `chart.RenderPng`.
+- `pub fun PxToEmu(px: I64) -> I64` — Converts pixels (96 DPI) to OOXML English Metric Units (`1 px = 9525 EMU`).
+- `pub fun EmuToPx(emu: I64) -> I64` — Converts EMU back to pixels (`9525 EMU = 1 px`).
+- `pub fun CleanHexColor(hex: String) -> String` — Strips a leading `#` from hex colors (OOXML expects `"RRGGBB"`).
 - `pub fun NewXmlWriter() -> Result[xml.XmlWriter,PptxError]` — Starts a fresh `xml.XmlWriter` with an XML declaration.
 - `pub fun XwOk(res: Result[Unit,xml.XmlError]) -> Result[Unit,PptxError]` — Maps `xml.XmlError` to `PptxError`.
 - `pub fun XwFinish(xw: xml.XmlWriter) -> Result[String,PptxError]` — Finishes an `xml.XmlWriter` and returns the serialized XML string.
 - `pub fun BuildRootRelsXml() -> Result[String,PptxError]` — Builds `_rels/.rels` pointing to `ppt/presentation.xml` and `docProps/core.xml`.
-- `pub fun BuildCorePropsXml(props: CoreProperties) -> Result[String,PptxError]` — Builds `docProps/core.xml` with strict XML escaping via `xml.XmlWriter`.
-- `pub fun ParseCoreProps(doc: xml.XmlDoc) -> CoreProperties` — Parses `docProps/core.xml` into `CoreProperties`.
-- `pub fun ParseRelsDoc(doc: xml.XmlDoc) -> List[OpcRel]` — Parses an OPC `.rels` XML document into a list of `OpcRel` entries.
-- `pub fun PxToEmu(px: I64) -> I64` — Converts pixels (96 DPI) to OOXML English Metric Units (`1 px = 9525 EMU`).
-- `pub fun EmuToPx(emu: I64) -> I64` — Converts EMU back to pixels (`9525 EMU = 1 px`).
-- `pub fun CleanHexColor(hex: String) -> String` — Strips a leading `#` from hex colors (OOXML expects `"RRGGBB"`).
-- `pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Result[Presentation,PptxError]` — Parses an OOXML `.pptx` byte buffer enforcing zip-slip, compression-ratio,
+- `pub fun BuildCorePropsXml(props: CoreProperties) -> Result[String,PptxError]` — Builds `docProps/core.xml` with strict XML escaping.
+- `pub fun ParseCoreProps(doc: xml.XmlDoc) -> CoreProperties` — Parses `docProps/core.xml` into `CoreProperties` in a single zero-alloc pass.
+- `pub fun ParseRelsDoc(doc: xml.XmlDoc) -> List[OpcRel]` — Parses an OPC `.rels` XML document into a list of `OpcRel` entries in a single pass.
+- `pub fun ParsePptxWithLimits(data: List[U8], limits: PptxLimits) -> Result[Presentation,PptxError]` — Parses an OOXML `.pptx` byte buffer enforcing zip-slip, symlink ban, duplicate-entry ban,
 - `pub fun ParsePptx(data: List[U8]) -> Result[Presentation,PptxError]` — Parses an OOXML `.pptx` byte buffer with default security limits.
 - `pub enum SlideAspect { Ratio16x9 Ratio4x3 }` — Standard slide aspect ratios.
 - `pub fun SlideAspect.WidthEmu(self) -> I64`

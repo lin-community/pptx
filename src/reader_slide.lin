@@ -1,0 +1,444 @@
+//! Zero-DOM streaming `XmlSliceReader` parsers for `presentation.xml`, `notesSlide.xml`, and `slide.xml`.
+
+import xml
+
+struct PresentationHeader {
+	aspect: SlideAspect = .Ratio16x9
+	slideRids: List[String]
+}
+
+struct PendingPic {
+	elemIdx: I64
+	relId: String
+	mediaPath: String
+	rect: Rect
+	altText: String
+}
+
+struct ParsedSlide {
+	slide: Slide
+	pics: List[PendingPic]
+}
+
+fun ParseSldSzStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> SlideAspect ! PptxError {
+	var is4x3Type = false
+	var cx: I64 = 12192000
+	var cy: I64 = 6858000
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .Attribute && rd.Depth() == ownDepth {
+			if SliceEq(tok.name, "type") {
+				is4x3Type = SliceEq(tok.value, "screen4x3")
+			} else if SliceEq(tok.name, "cx") {
+				cx = ParseSliceIntOr(tok.value, 12192000)
+			} else if SliceEq(tok.name, "cy") {
+				cy = ParseSliceIntOr(tok.value, 6858000)
+			}
+		}
+	}
+	if is4x3Type || (cy > 0 && cx * 3 == cy * 4) {
+		return .Ok(.Ratio4x3)
+	}
+	.Ok(.Ratio16x9)
+}
+
+fun ParseSldIdLstStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	maxEntries: I64,
+	out: List[String],
+) -> Unit ! PptxError {
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind != .StartElement || rd.Depth() != childDepth || !SliceEq(tok.name, "p:sldId") {
+			continue
+		}
+		let rid = try ReadSingleAttrElemStream(var rd, partName, childDepth, "r:id", "")
+		if rid.Len() == 0 {
+			continue
+		}
+		if out.Len() >= maxEntries {
+			return .Err(PptxErr(.LimitExceeded, "slide reference count exceeds maxEntries (${maxEntries})"))
+		}
+		out.Push(rid)
+	}
+	.Ok(.())
+}
+
+/// Streams `ppt/presentation.xml` into slide aspect ratio and ordered slide relationship IDs.
+fun ParsePresentationSlice(
+	raw: Slice[U8],
+	partName: String,
+	xmlLimits: xml.XmlLimits,
+	maxEntries: I64,
+) -> PresentationHeader ! PptxError {
+	var rd = xml.XmlSliceReader.NewWith(raw, xmlLimits)
+	var aspect = SlideAspect.Ratio16x9
+	let slideRids = List[String].WithCapacity(8)
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == 2 {
+			if SliceEq(tok.name, "p:sldSz") {
+				aspect = try ParseSldSzStream(var rd, partName, 2)
+			} else if SliceEq(tok.name, "p:sldIdLst") {
+				try ParseSldIdLstStream(var rd, partName, 2, maxEntries, slideRids)
+			}
+		}
+	}
+	.Ok(PresentationHeader{ aspect: aspect; slideRids: slideRids })
+}
+
+fun ParseNotesSpStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> String ! PptxError {
+	var notes = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth &&
+				SliceEq(tok.name, "p:txBody") && notes.Len() == 0 {
+			notes = try ParseTxBodyPlainStream(var rd, partName, childDepth, false)
+		}
+	}
+	.Ok(notes)
+}
+
+/// Streams `ppt/notesSlides/notesSlideN.xml` to extract speaker notes while validating the full XML document.
+fun ParseNotesSlice(raw: Slice[U8], partName: String, xmlLimits: xml.XmlLimits) -> String ! PptxError {
+	var rd = xml.XmlSliceReader.NewWith(raw, xmlLimits)
+	var notes = ""
+	var inCSld = false
+	var inSpTree = false
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof {
+			break
+		}
+		if tok.kind == .StartElement {
+			let d = rd.Depth()
+			if d == 2 && SliceEq(tok.name, "p:cSld") {
+				inCSld = true
+			} else if d == 3 && inCSld && SliceEq(tok.name, "p:spTree") {
+				inSpTree = true
+			} else if d == 4 && inSpTree && SliceEq(tok.name, "p:sp") && notes.Len() == 0 {
+				notes = try ParseNotesSpStream(var rd, partName, 4)
+			}
+		} else if tok.kind == .EndElement {
+			if rd.Depth() < 3 {
+				inSpTree = false
+			}
+			if rd.Depth() < 2 {
+				inCSld = false
+			}
+		}
+	}
+	.Ok(notes)
+}
+
+fun ParseNvSpPrStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> struct(String, Bool) ! PptxError {
+	var name = "Shape"
+	var isTxBox = false
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "p:cNvPr") {
+				name = try ReadSingleAttrElemStream(var rd, partName, childDepth, "name", "Shape")
+			} else if SliceEq(tok.name, "p:cNvSpPr") {
+				let txVal = try ReadSingleAttrElemStream(var rd, partName, childDepth, "txBox", "0")
+				isTxBox = txVal == "1"
+			}
+		}
+	}
+	.Ok(.(name, isTxBox))
+}
+
+struct SpStyleProps {
+	rect: Rect
+	prst: String = "rect"
+	fillHex: String = ""
+	borderHex: String = ""
+}
+
+fun ParseSpPrStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> SpStyleProps ! PptxError {
+	var st = SpStyleProps{
+		rect: Rect{
+			x: 0
+			y: 0
+			w: 0
+			h: 0
+		}
+	}
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "a:xfrm") {
+				st.rect = try ParseXfrmStream(var rd, partName, childDepth)
+			} else if SliceEq(tok.name, "a:prstGeom") {
+				st.prst = try ReadSingleAttrElemStream(var rd, partName, childDepth, "prst", "rect")
+			} else if SliceEq(tok.name, "a:solidFill") {
+				st.fillHex = try ParseSolidFillDirectStream(var rd, partName, childDepth)
+			} else if SliceEq(tok.name, "a:ln") {
+				st.borderHex = try ParseSolidFillParentStream(var rd, partName, childDepth)
+			}
+		}
+	}
+	.Ok(st)
+}
+
+fun ParseSpElementStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> SlideElement ! PptxError {
+	var name = "Shape"
+	var isTxBox = false
+	var st = SpStyleProps{
+		rect: Rect{
+			x: 0
+			y: 0
+			w: 0
+			h: 0
+		}
+	}
+	var paras: List[SlideParagraph] = []
+	var shapeText = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind != .StartElement || rd.Depth() != childDepth {
+			continue
+		}
+		if SliceEq(tok.name, "p:nvSpPr") {
+			let nv = try ParseNvSpPrStream(var rd, partName, childDepth)
+			name = nv.0
+			isTxBox = nv.1
+		} else if SliceEq(tok.name, "p:spPr") {
+			st = try ParseSpPrStream(var rd, partName, childDepth)
+		} else if SliceEq(tok.name, "p:txBody") {
+			if isTxBox {
+				paras = try ParseTxBodyParagraphsStream(var rd, partName, childDepth)
+			} else {
+				shapeText = try ParseTxBodyPlainStream(var rd, partName, childDepth, true)
+			}
+		}
+	}
+	if isTxBox {
+		return .Ok(.TextBoxEl(TextBox{
+			name: name
+			rect: st.rect
+			paragraphs: paras
+			fillHex: st.fillHex
+			borderHex: st.borderHex
+		}))
+	}
+	.Ok(.ShapeEl(Shape{
+		name: name
+		kind: ShapeKind.FromPrst(st.prst)
+		rect: st.rect
+		fillHex: st.fillHex
+		borderHex: st.borderHex
+		text: shapeText
+	}))
+}
+
+fun ParseNvPicNameStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> String ! PptxError {
+	var alt = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "p:cNvPr") {
+			alt = try ReadSingleAttrElemStream(var rd, partName, childDepth, "name", "")
+		}
+	}
+	.Ok(alt)
+}
+
+fun ParseBlipFillRidStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> String ! PptxError {
+	var rid = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:blip") {
+			rid = try ReadSingleAttrElemStream(var rd, partName, childDepth, "r:embed", "")
+		}
+	}
+	.Ok(rid)
+}
+
+fun ParsePicSpPrRectStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> Rect ! PptxError {
+	var rect = Rect{
+		x: 0
+		y: 0
+		w: 0
+		h: 0
+	}
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "a:xfrm") {
+			rect = try ParseXfrmStream(var rd, partName, childDepth)
+		}
+	}
+	.Ok(rect)
+}
+
+fun ParsePicElementStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	sDir: String,
+	slideRels: List[OpcRel],
+	var slide: Slide,
+	pics: List[PendingPic],
+) -> Unit ! PptxError {
+	var alt = ""
+	var rid = ""
+	var rect = Rect{
+		x: 0
+		y: 0
+		w: 0
+		h: 0
+	}
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth {
+			if SliceEq(tok.name, "p:nvPicPr") {
+				alt = try ParseNvPicNameStream(var rd, partName, childDepth)
+			} else if SliceEq(tok.name, "p:blipFill") {
+				rid = try ParseBlipFillRidStream(var rd, partName, childDepth)
+			} else if SliceEq(tok.name, "p:spPr") {
+				rect = try ParsePicSpPrRectStream(var rd, partName, childDepth)
+			}
+		}
+	}
+	if let .Some(rel) = FindRel(slideRels.AsSlice(), rid) {
+		if rel.external {
+			return .Err(PptxErr(.PathTraversal, "external image relationship rejected: ${rel.target}"))
+		}
+		let mPath = try ResolveRelTarget(sDir, rel.target)
+		let idx = slide.elements.Len()
+		slide.elements.Push(.ImageEl(SlideImage{ rect: rect; altText: alt }))
+		pics.Push(PendingPic{
+			elemIdx: idx
+			relId: rid
+			mediaPath: mPath
+			rect: rect
+			altText: alt
+		})
+	}
+	.Ok(.())
+}
+
+fun ParseBgStream(var rd: xml.XmlSliceReader, partName: String, ownDepth: I64) -> String ! PptxError {
+	var color = ""
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind == .StartElement && rd.Depth() == childDepth && SliceEq(tok.name, "p:bgPr") {
+			color = try ParseSolidFillParentStream(var rd, partName, childDepth)
+		}
+	}
+	.Ok(color)
+}
+
+fun ParseSpTreeStream(
+	var rd: xml.XmlSliceReader,
+	partName: String,
+	ownDepth: I64,
+	sDir: String,
+	slideRels: List[OpcRel],
+	var slide: Slide,
+	pics: List[PendingPic],
+) -> Unit ! PptxError {
+	let childDepth = ownDepth + 1
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof || (tok.kind == .EndElement && rd.Depth() < ownDepth) {
+			break
+		}
+		if tok.kind != .StartElement || rd.Depth() != childDepth {
+			continue
+		}
+		if SliceEq(tok.name, "p:sp") {
+			slide.elements.Push(try ParseSpElementStream(var rd, partName, childDepth))
+		} else if SliceEq(tok.name, "p:graphicFrame") {
+			if let .Some(tbl) = try ParseGraphicFrameTableStream(var rd, partName, childDepth) {
+				slide.elements.Push(.TableEl(tbl))
+			}
+		} else if SliceEq(tok.name, "p:pic") {
+			try ParsePicElementStream(var rd, partName, childDepth, sDir, slideRels, var slide, pics)
+		}
+	}
+	.Ok(.())
+}
+
+/// Streams `ppt/slides/slideN.xml` into a `Slide` and ordered pending image references with zero DOM allocations.
+fun ParseSlideSlice(
+	raw: Slice[U8],
+	partName: String,
+	xmlLimits: xml.XmlLimits,
+	sDir: String,
+	slideRels: List[OpcRel],
+) -> ParsedSlide ! PptxError {
+	var rd = xml.XmlSliceReader.NewWith(raw, xmlLimits)
+	var slide = Slide.New()
+	let pics: List[PendingPic] = []
+	var inCSld = false
+	for true {
+		let tok = try NextXmlTok(var rd, partName)
+		if tok.kind == .Eof {
+			break
+		}
+		if tok.kind == .EndElement && rd.Depth() < 2 {
+			inCSld = false
+			continue
+		}
+		if tok.kind != .StartElement {
+			continue
+		}
+		let d = rd.Depth()
+		if d == 2 && SliceEq(tok.name, "p:cSld") {
+			inCSld = true
+		} else if d == 3 && inCSld && SliceEq(tok.name, "p:bg") {
+			slide.backgroundHex = try ParseBgStream(var rd, partName, 3)
+		} else if d == 3 && inCSld && SliceEq(tok.name, "p:spTree") {
+			try ParseSpTreeStream(var rd, partName, 3, sDir, slideRels, var slide, pics)
+		}
+	}
+	.Ok(ParsedSlide{ slide: slide; pics: pics })
+}

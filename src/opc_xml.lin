@@ -1,0 +1,357 @@
+//! XML 1.0 escaping, `XmlWriter` adapters, and OPC core-properties / `.rels` serializers & DOM parsers.
+
+import xml
+
+@Inline
+fun PushStr(buf: List[U8], s: String) {
+	let bs = s.Bytes()
+	if bs.Len() > 0 {
+		buf.AppendSlice(bs)
+	}
+}
+
+@Inline
+fun PushI64Bytes(buf: List[U8], v: I64) {
+	if v == 0 {
+		buf.Push(b'0')
+		return
+	}
+	var n = v
+	if n < 0 {
+		buf.Push(b'-')
+		n = -n
+	}
+	var tmp: Array[U8, 24] = Array.Zero()
+	var pos: I64 = 24
+	for n > 0 {
+		pos -= 1
+		tmp[pos] = b'0' + (n % 10) as U8
+		n = n / 10
+	}
+	buf.AppendSlice(tmp.AsSlice()[pos..24])
+}
+
+@Inline
+fun PushXmlTextEntity(buf: List[U8], b: U8) {
+	if b == b'&' {
+		PushStr(buf, "&amp;")
+	} else if b == b'<' {
+		PushStr(buf, "&lt;")
+	} else if b == b'>' {
+		PushStr(buf, "&gt;")
+	} else {
+		PushStr(buf, "&#13;")
+	}
+}
+
+@Inline
+fun PushXmlAttrEntity(buf: List[U8], b: U8) {
+	if b == b'&' {
+		PushStr(buf, "&amp;")
+	} else if b == b'<' {
+		PushStr(buf, "&lt;")
+	} else if b == b'>' {
+		PushStr(buf, "&gt;")
+	} else if b == b'"' {
+		PushStr(buf, "&quot;")
+	} else if b == b'\'' {
+		PushStr(buf, "&apos;")
+	} else if b == b'\r' {
+		PushStr(buf, "&#13;")
+	} else if b == b'\n' {
+		PushStr(buf, "&#10;")
+	} else {
+		PushStr(buf, "&#9;")
+	}
+}
+
+@Cold
+fun AppendXmlTextBytesSlow(buf: List[U8], bs: Slice[U8], needsValidate: Bool) -> Unit ! PptxError {
+	if needsValidate {
+		match xml.ValidateXmlBytes(bs) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(PptxErr(.XmlError, e.ToString()))
+		}
+	}
+	let n = bs.Len()
+	var chunkStart: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
+			if i > chunkStart {
+				buf.AppendSlice(bs[chunkStart..i])
+			}
+			PushXmlTextEntity(buf, b)
+			chunkStart = i + 1
+		}
+		i += 1
+	}
+	if chunkStart < n {
+		buf.AppendSlice(bs[chunkStart..n])
+	}
+	.Ok(.())
+}
+
+/// Appends strictly XML-1.0-validated and escaped character data directly into `buf`.
+fun AppendXmlTextBytes(buf: List[U8], s: String) -> Unit ! PptxError {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	var needsEscape = false
+	var needsValidate = false
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'\r' {
+			needsEscape = true
+		} else if (b < 0x20u8 && b != b'\n' && b != b'\t') || b >= 0x80u8 {
+			needsValidate = true
+		}
+		i += 1
+	}
+	if !needsEscape && !needsValidate {
+		buf.AppendSlice(bs)
+		return .Ok(.())
+	}
+	if !needsEscape {
+		match xml.ValidateXmlBytes(bs) {
+			.Ok(_) => {
+				buf.AppendSlice(bs)
+				return .Ok(.())
+			}
+			.Err(e) => return .Err(PptxErr(.XmlError, e.ToString()))
+		}
+	}
+	AppendXmlTextBytesSlow(buf, bs, needsValidate)
+}
+
+@Cold
+fun AppendXmlAttrBytesSlow(buf: List[U8], bs: Slice[U8], needsValidate: Bool) -> Unit ! PptxError {
+	if needsValidate {
+		match xml.ValidateXmlBytes(bs) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(PptxErr(.XmlError, e.ToString()))
+		}
+	}
+	let n = bs.Len()
+	var chunkStart: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' || b == b'\r' || b == b'\n' || b == b'\t' {
+			if i > chunkStart {
+				buf.AppendSlice(bs[chunkStart..i])
+			}
+			PushXmlAttrEntity(buf, b)
+			chunkStart = i + 1
+		}
+		i += 1
+	}
+	if chunkStart < n {
+		buf.AppendSlice(bs[chunkStart..n])
+	}
+	.Ok(.())
+}
+
+/// Appends strictly XML-1.0-validated and escaped attribute value text directly into `buf`.
+fun AppendXmlAttrBytes(buf: List[U8], s: String) -> Unit ! PptxError {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	var needsEscape = false
+	var needsValidate = false
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' || b == b'\r' || b == b'\n' || b == b'\t' {
+			needsEscape = true
+		} else if b < 0x20u8 || b >= 0x80u8 {
+			needsValidate = true
+		}
+		i += 1
+	}
+	if !needsEscape && !needsValidate {
+		buf.AppendSlice(bs)
+		return .Ok(.())
+	}
+	if !needsEscape {
+		match xml.ValidateXmlBytes(bs) {
+			.Ok(_) => {
+				buf.AppendSlice(bs)
+				return .Ok(.())
+			}
+			.Err(e) => return .Err(PptxErr(.XmlError, e.ToString()))
+		}
+	}
+	AppendXmlAttrBytesSlow(buf, bs, needsValidate)
+}
+
+/// Starts a fresh `xml.XmlWriter` with an XML declaration.
+pub fun NewXmlWriter() -> xml.XmlWriter ! PptxError {
+	var xw = xml.XmlWriter.New()
+	match xw.WriteDeclaration("1.0", "UTF-8", "yes") {
+		.Ok(_) => .Ok(xw)
+		.Err(e) => .Err(PptxErr(.XmlError, e.ToString()))
+	}
+}
+
+/// Maps `xml.XmlError` to `PptxError`.
+pub fun XwOk(res: Unit ! xml.XmlError) -> Unit ! PptxError {
+	match res {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(PptxErr(.XmlError, e.ToString()))
+	}
+}
+
+/// Finishes an `xml.XmlWriter` and returns the serialized XML string.
+pub fun XwFinish(xw: xml.XmlWriter) -> String ! PptxError {
+	match xw.Finish() {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(PptxErr(.XmlError, e.ToString()))
+	}
+}
+
+/// Builds `_rels/.rels` pointing to `ppt/presentation.xml` and `docProps/core.xml`.
+pub fun BuildRootRelsXml() -> String ! PptxError {
+	.Ok(ROOT_RELS_XML)
+}
+
+fun AppendTaggedPropBytes(buf: List[U8], openTag: String, closeTag: String, val: String) -> Unit ! PptxError {
+	if val.Len() == 0 {
+		return .Ok(.())
+	}
+	PushStr(buf, openTag)
+	try AppendXmlTextBytes(buf, val)
+	PushStr(buf, closeTag)
+	.Ok(.())
+}
+
+/// Serializes `docProps/core.xml` directly into `buf` with strict XML escaping.
+fun BuildCorePropsBytes(buf: List[U8], props: CoreProperties) -> Unit ! PptxError {
+	buf.Clear()
+	PushStr(
+		buf,
+		#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/">"#,
+	)
+	try AppendTaggedPropBytes(buf, "<dc:title>", "</dc:title>", props.title)
+	try AppendTaggedPropBytes(buf, "<dc:subject>", "</dc:subject>", props.subject)
+	try AppendTaggedPropBytes(buf, "<dc:creator>", "</dc:creator>", props.creator)
+	try AppendTaggedPropBytes(buf, "<cp:keywords>", "</cp:keywords>", props.keywords)
+	try AppendTaggedPropBytes(buf, "<dc:description>", "</dc:description>", props.description)
+	PushStr(buf, "</cp:coreProperties>")
+	.Ok(.())
+}
+
+/// Builds `docProps/core.xml` with strict XML escaping.
+pub fun BuildCorePropsXml(props: CoreProperties) -> String ! PptxError {
+	let cap = 320 + props.title.Len() + props.creator.Len() + props.subject.Len() + props.keywords.Len() +
+		props.description.Len()
+	let buf = List[U8].WithCapacity(cap)
+	try BuildCorePropsBytes(buf, props)
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+/// Zero-allocation single-pass text extraction for an XML element node.
+fun DirectNodeText(doc: xml.XmlDoc, nodesSl: Slice[xml.XmlNode], nodeIdx: I32) -> String {
+	let idx = nodeIdx as I64
+	if idx < 0 || idx >= nodesSl.Len() {
+		return ""
+	}
+	let first = nodesSl[idx].firstChild
+	if first == xml.NO_NODE {
+		return ""
+	}
+	let fn = nodesSl[first as I64]
+	if fn.nextSibling == xml.NO_NODE && (fn.kind == .Text || fn.kind == .Cdata) {
+		return fn.value
+	}
+	doc.TextContent(nodeIdx)
+}
+
+/// Parses `docProps/core.xml` into `CoreProperties` in a single zero-alloc pass.
+pub fun ParseCoreProps(doc: xml.XmlDoc) -> CoreProperties {
+	let root = doc.RootIndex()
+	var props = CoreProperties{}
+	let nodesSl = doc.nodes.AsSlice()
+	let rIdx = root as I64
+	if rIdx < 0 || rIdx >= nodesSl.Len() {
+		return props
+	}
+	var cur = nodesSl[rIdx].firstChild
+	for cur != xml.NO_NODE {
+		let n = nodesSl[cur as I64]
+		if n.kind == .Element {
+			if n.name == "dc:title" {
+				props.title = DirectNodeText(doc, nodesSl, cur)
+			} else if n.name == "dc:subject" {
+				props.subject = DirectNodeText(doc, nodesSl, cur)
+			} else if n.name == "dc:creator" {
+				props.creator = DirectNodeText(doc, nodesSl, cur)
+			} else if n.name == "cp:keywords" {
+				props.keywords = DirectNodeText(doc, nodesSl, cur)
+			} else if n.name == "dc:description" {
+				props.description = DirectNodeText(doc, nodesSl, cur)
+			}
+		}
+		cur = n.nextSibling
+	}
+	props
+}
+
+fun ParseSingleRelNode(attrsSl: Slice[xml.XmlAttrEntry], firstAttr: I32) -> ?OpcRel {
+	var id = ""
+	var relType = ""
+	var target = ""
+	var external = false
+	var aIdx = firstAttr
+	for aIdx != xml.NO_ATTR {
+		let a = attrsSl[aIdx as I64]
+		if a.name == "Id" {
+			id = a.value
+		} else if a.name == "Type" {
+			relType = a.value
+		} else if a.name == "Target" {
+			target = a.value
+		} else if a.name == "TargetMode" {
+			external = a.value == "External"
+		}
+		aIdx = a.next
+	}
+	if id.Len() > 0 && target.Len() > 0 {
+		return .Some(OpcRel{
+			id: id
+			relType: relType
+			target: target
+			external: external
+		})
+	}
+	.None
+}
+
+/// Parses an OPC `.rels` XML document into a list of `OpcRel` entries in a single pass.
+pub fun ParseRelsDoc(doc: xml.XmlDoc) -> List[OpcRel] {
+	let root = doc.RootIndex()
+	let nodesSl = doc.nodes.AsSlice()
+	let attrsSl = doc.attributes.AsSlice()
+	let out = List[OpcRel].WithCapacity(8)
+	let rIdx = root as I64
+	if rIdx < 0 || rIdx >= nodesSl.Len() {
+		return out
+	}
+	var cur = nodesSl[rIdx].firstChild
+	for cur != xml.NO_NODE {
+		let n = nodesSl[cur as I64]
+		if n.kind == .Element && n.name == "Relationship" {
+			if let .Some(rel) = ParseSingleRelNode(attrsSl, n.firstAttr) {
+				out.Push(rel)
+			}
+		}
+		cur = n.nextSibling
+	}
+	out
+}

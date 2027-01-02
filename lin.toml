@@ -1,6 +1,6 @@
 [package]
 name = "pptx"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin OOXML .pptx (PresentationML) builder and reader reusing zip, xml, image, chart, and bytes, with 16:9/4:3 slides, masters/layouts, styled text boxes, shapes, tables, embedded images/charts, speaker notes, metadata, and zip-slip/XXE guards."
